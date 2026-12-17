@@ -1,0 +1,95 @@
+# Builds Horizon Android with the Java bridge. Needs no fork of the base code: it downloads
+# GoyDevv/Horizon-Android at the exact commit the patch was made for, applies the .patch that
+# sits in this repository's root, and builds an arm64 APK.
+# Save as .github/workflows/build-java-bridge.yml, then Actions > Build Horizon + Java bridge > Run workflow.
+name: Build Horizon + Java bridge
+on:
+  workflow_dispatch:
+    inputs:
+      java_mods:
+        description: Include the Java bridge (feature java-mods)
+        type: boolean
+        default: true
+permissions:
+  contents: read
+jobs:
+  apk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    env:
+      BASE_SHA: 5ad955a955f3c8ab63da3b7e0cbd26924f38e964
+      ABI: arm64-v8a
+      CARGO_BUILD_JOBS: '2'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_TARGET_DIR: ${{ github.workspace }}/base/.local/ci-target
+      HORIZON_TELEMETRY_URL: 'off'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          path: overlay
+          persist-credentials: false
+      - name: Download the base code and apply the patch
+        run: |
+          patch_file=$(ls overlay/*.patch | head -n 1)
+          echo "patch: $patch_file"
+          git init -q base
+          cd base
+          git remote add origin https://github.com/GoyDevv/Horizon-Android
+          git fetch -q --depth 1 origin "$BASE_SHA"
+          git checkout -q FETCH_HEAD
+          git apply --check "../$patch_file"
+          git apply "../$patch_file"
+          git status --short
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3
+        with:
+          distribution: temurin
+          java-version: '25'
+      - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a
+        with:
+          gradle-version: '8.14'
+      - name: Install Android toolchain
+        working-directory: base
+        run: |
+          sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          if [[ ! -x "$sdkmanager" ]]; then
+            sdkmanager=$(find "$ANDROID_HOME/cmdline-tools" -type f -path '*/bin/sdkmanager' | sort -V | tail -n 1)
+          fi
+          test -x "$sdkmanager"
+          "$sdkmanager" --sdk_root="$ANDROID_HOME" 'platforms;android-35' 'build-tools;35.0.0' 'ndk;28.2.13676358'
+          rustup target add aarch64-linux-android
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            base/.local/ci-target
+          key: java-bridge-${{ runner.os }}-${{ env.BASE_SHA }}-${{ github.sha }}
+          restore-keys: |
+            java-bridge-${{ runner.os }}-${{ env.BASE_SHA }}-
+      - name: Prepare the pinned engine tables
+        working-directory: base
+        run: python3 tools/android_prepare.py --java-home "$JAVA_HOME"
+      - name: Build the APK with Gradle
+        working-directory: base
+        env:
+          JAVA_MODS: ${{ inputs.java_mods }}
+        run: |
+          extra=()
+          if [[ "$JAVA_MODS" == "true" ]]; then extra+=(--java-mods); fi
+          python3 tools/android_build.py --abi "$ABI" --public --profile fast "${extra[@]}" \
+            --sdk "$ANDROID_HOME" --java-home "${JAVA_HOME_17_X64:-$JAVA_HOME}" --gradle "$(command -v gradle)" \
+            --ndk-version 28.2.13676358 --build-tools-version 35.0.0 \
+            --dev-build "${GITHUB_RUN_NUMBER}.${BASE_SHA:0:12}" \
+            --dev-version-code "$((1000 + GITHUB_RUN_NUMBER))"
+      - name: Collect the APK
+        working-directory: base
+        run: |
+          mkdir dist
+          cp ".local/android/apk/$ABI/horizon-android-public.apk" "dist/Horizon-Android-JavaBridge-$ABI.apk"
+          (cd dist && sha256sum "Horizon-Android-JavaBridge-$ABI.apk" > SHA256SUMS.txt)
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: horizon-android-java-bridge-${{ env.ABI }}
+          path: base/dist/
+          if-no-files-found: error
+          retention-days: 14
