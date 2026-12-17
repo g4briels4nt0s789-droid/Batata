@@ -1,0 +1,776 @@
+diff --git a/.github/workflows/android-source.yml b/.github/workflows/android-source.yml
+index fb822a6..5112525 100644
+--- a/.github/workflows/android-source.yml
++++ b/.github/workflows/android-source.yml
+@@ -15,6 +15,10 @@ on:
+         description: Build a public APK for one ABI and upload it as an artifact
+         type: boolean
+         default: false
++      java_mods:
++        description: Build the optional Java bridge into the APK (feature java-mods)
++        type: boolean
++        default: false
+       abi:
+         description: ABI built when build_apk is enabled
+         type: choice
+@@ -134,8 +138,11 @@ jobs:
+       - name: Build the debug APK with Gradle
+         env:
+           ABI: ${{ inputs.abi }}
++          JAVA_MODS: ${{ inputs.java_mods }}
+         run: |
+-          python3 tools/android_build.py --abi "$ABI" --public --profile fast \
++          extra=()
++          if [[ "$JAVA_MODS" == "true" ]]; then extra+=(--java-mods); fi
++          python3 tools/android_build.py --abi "$ABI" --public --profile fast "${extra[@]}" \
+             --sdk "$ANDROID_HOME" --java-home "${JAVA_HOME_17_X64:-$JAVA_HOME}" --gradle "$(command -v gradle)" \
+             --ndk-version 28.2.13676358 --build-tools-version 35.0.0 \
+             --dev-build "${GITHUB_RUN_NUMBER}.${GITHUB_SHA:0:12}" \
+diff --git a/Cargo.toml b/Cargo.toml
+index 88e780b..47e0533 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -2,6 +2,7 @@
+ exclude = ["launcher", "crates/horizon-telemetry-server", "crates/horizon-mod-registry", "third_party/wgpu-hal", "third_party/winit", "third_party/naga"]
+ members = [
+     "crates/horizon-android",
++    "crates/horizon-jvm-host",
+     "crates/horizon-core",
+     "crates/horizon-dualsense",
+     "crates/horizon-narrator",
+diff --git a/crates/horizon-android/Cargo.toml b/crates/horizon-android/Cargo.toml
+index e6b738c..ff679ce 100644
+--- a/crates/horizon-android/Cargo.toml
++++ b/crates/horizon-android/Cargo.toml
+@@ -37,7 +37,9 @@ horizon-protocol = { path = "../horizon-protocol" }
+ horizon-server-files = { path = "../horizon-server-files" }
+ horizon-shaders = { path = "../horizon-shaders" }
+ horizon-friends = { path = "../horizon-friends" }
+-# Native mod discovery shares the upstream index. Java mods are not supported.
++# Optional Java bridge (feature `java-mods`): one in-process OpenJDK 25 VM, loaded at run time.
++horizon-jvm-host = { path = "../horizon-jvm-host", optional = true, features = ["installer"] }
++# Native mod discovery shares the upstream index.
+ horizon-mods = { path = "../horizon-mods", default-features = false, features = ["index"] }
+ wgpu = { version = "30.0.1", default-features = false, features = ["std", "parking_lot", "vulkan", "metal", "wgsl", "naga-ir"] }
+ winit = { version = "0.30.13", features = ["android-native-activity"] }
+@@ -76,6 +78,8 @@ rustix = { version = "1", default-features = false, features = ["std", "time", "
+ default = ["mods", "audio"]
+ audio = ["horizon-client/audio"]
+ controllers = []
++# Java mods: starts the bridge's Java VM when a runtime is installed (docs/java-bridge-android.md).
++java-mods = ["dep:horizon-jvm-host"]
+ mods = ["horizon-client/mods", "horizon-mods/runtime"]
+ 
+ [lints]
+diff --git a/crates/horizon-client/src/android_main.rs b/crates/horizon-client/src/android_main.rs
+index 0aacf3f..446c981 100644
+--- a/crates/horizon-client/src/android_main.rs
++++ b/crates/horizon-client/src/android_main.rs
+@@ -216,6 +216,8 @@ fn android_main(app: AndroidApp) {
+     };
+     backend::initialize(home.clone());
+     horizon_client::logging::set_private_home(home.clone());
++    #[cfg(feature = "java-mods")]
++    java_bridge::start(&home);
+     if let Err(error) = diagnostics::initialize(&home, serde_json::json!({})) {
+         log::error!("Cannot initialize local diagnostics: {error}");
+     }
+@@ -289,3 +291,78 @@ fn android_main(app: AndroidApp) {
+     drop(launcher);
+     drop(_exit_guard);
+ }
++
++/// The optional Java bridge (feature `java-mods`). On first start it downloads a pinned OpenJDK 25
++/// runtime (about 38 MB, checked by SHA-256) into `<files>/runtime/java25`, then starts one
++/// in-process Java VM. Mod jars go in `<files>/java-mods`. Any failure only logs: the game starts
++/// as usual without Java. See docs/java-bridge-android.md.
++#[cfg(feature = "java-mods")]
++mod java_bridge {
++    use horizon_jvm_host::{JvmConfig, JvmHost, find_runtime};
++    use std::path::{Path, PathBuf};
++
++    pub fn start(home: &Path) {
++        let home = home.to_path_buf();
++        // Off the startup path (download, unpack and VM start take a while), and on a thread that
++        // never exits: the thread that creates a VM is its main thread.
++        let spawned = std::thread::Builder::new().name("java-bridge".into()).spawn(move || {
++            if let Err(message) = run(&home) {
++                log::error!("Java bridge: {message}");
++            }
++            loop {
++                std::thread::park();
++            }
++        });
++        if let Err(e) = spawned {
++            log::error!("Java bridge: cannot start its thread: {e}");
++        }
++    }
++
++    fn run(home: &Path) -> Result<(), String> {
++        let runtime = match find_runtime(Some(home)) {
++            Some(runtime) => runtime,
++            None => install(home)?,
++        };
++        let mods_dir = home.join("java-mods");
++        let tmp_dir = home.join("java-tmp");
++        let _ = std::fs::create_dir_all(&mods_dir);
++        let _ = std::fs::create_dir_all(&tmp_dir);
++        let mut jars: Vec<PathBuf> = std::fs::read_dir(&mods_dir)
++            .map(|d| d.flatten().map(|e| e.path()).collect())
++            .unwrap_or_default();
++        jars.retain(|p| p.extension().is_some_and(|x| x == "jar"));
++        jars.sort();
++        let mut config = JvmConfig::new(runtime);
++        config.classpath = jars;
++        config.tmp_dir = Some(tmp_dir);
++        config.max_heap_mb = 1024;
++        // A phone has no use for G1's footprint.
++        config.extra_options.push("-XX:+UseSerialGC".into());
++        let host = JvmHost::start(&config).map_err(|e| e.to_string())?;
++        let version = host.system_property("java.version").map_err(|e| e.to_string())?;
++        log::info!(
++            "Java bridge: VM up, Java {} ({} mod jars on the classpath)",
++            version.unwrap_or_default(),
++            config.classpath.len()
++        );
++        Ok(())
++    }
++
++    #[cfg(target_arch = "aarch64")]
++    fn install(home: &Path) -> Result<PathBuf, String> {
++        use horizon_jvm_host::installer;
++        let mut next_log = 0u64;
++        installer::ensure_runtime(home, &installer::OPENJDK25_ANDROID_ARM64, &mut |bytes| {
++            if bytes >= next_log {
++                log::info!("Java bridge: downloaded {} MB of the Java runtime", bytes / 1_000_000);
++                next_log = bytes + 10_000_000;
++            }
++        })
++        .map_err(|e| e.to_string())
++    }
++
++    #[cfg(not(target_arch = "aarch64"))]
++    fn install(_home: &Path) -> Result<PathBuf, String> {
++        Err("no Java 25 runtime is published for this CPU (arm64 only)".into())
++    }
++}
+diff --git a/crates/horizon-jvm-host/Cargo.toml b/crates/horizon-jvm-host/Cargo.toml
+new file mode 100644
+index 0000000..bc3c122
+--- /dev/null
++++ b/crates/horizon-jvm-host/Cargo.toml
+@@ -0,0 +1,25 @@
++[package]
++name = "horizon-jvm-host"
++version = "0.1.0"
++edition.workspace = true
++license.workspace = true
++description = "Hosts one in-process Java VM (a downloaded OpenJDK 25 runtime, dlopen'd at run time) for Horizon's optional Java mod bridge. Works on Linux, Windows and Android."
++publish = false
++
++[dependencies]
++jni = { version = "0.21", features = ["invocation"] }
++log = "0.4"
++# `installer`: downloads, checks and unpacks a Java runtime into the app's files directory.
++ureq = { version = "2", default-features = false, features = ["tls"], optional = true }
++sha2 = { version = "0.10", optional = true }
++lzma-rs = { version = "0.3", optional = true }
++tar = { version = "0.4", default-features = false, optional = true }
++
++[dev-dependencies]
++sha2 = "0.10"
++
++[features]
++installer = ["dep:ureq", "dep:sha2", "dep:lzma-rs", "dep:tar"]
++
++[lints]
++workspace = true
+diff --git a/crates/horizon-jvm-host/src/installer.rs b/crates/horizon-jvm-host/src/installer.rs
+new file mode 100644
+index 0000000..8328756
+--- /dev/null
++++ b/crates/horizon-jvm-host/src/installer.rs
+@@ -0,0 +1,147 @@
++//! Downloads a Java runtime (`.tar.xz`), checks its SHA-256 and unpacks it. Feature `installer`.
++//!
++//! Android gives the app no way to put files in its private folder from outside, so the app
++//! fetches the runtime itself. The download is pinned by hash: a changed or tampered file is
++//! refused before anything is unpacked or run.
++
++use sha2::{Digest, Sha256};
++use std::fmt;
++use std::fs::{self, File};
++use std::io::{BufReader, BufWriter, Read, Write};
++use std::path::{Path, PathBuf};
++
++/// A runtime archive: where it is and which bytes it must be.
++#[derive(Clone, Copy, Debug)]
++pub struct RuntimeSource {
++    pub url: &'static str,
++    /// Lowercase hex SHA-256 of the `.tar.xz`.
++    pub sha256: &'static str,
++}
++
++/// OpenJDK 25.0.5 for Android arm64 (Bionic), a Pojav/Zalith-style standalone JRE
++/// (github.com/AhooraZen/PojavLauncher-OpenJDK25-Android). It includes `jdk.compiler`. It does
++/// not include `libc++_shared.so`; the app ships that one.
++pub const OPENJDK25_ANDROID_ARM64: RuntimeSource = RuntimeSource {
++    url: "https://github.com/AhooraZen/PojavLauncher-OpenJDK25-Android/releases/download/rolling-latest/jre25-arm64-20260918-release.tar.xz",
++    sha256: "7dbad2c4c5938f2bd9c2909a2194bd3ff28a54e2809b49d74b96cd3f9b9e36f4",
++};
++
++#[derive(Debug)]
++pub enum InstallError {
++    Io(std::io::Error),
++    Download(String),
++    /// The archive's hash is not the pinned one; nothing was unpacked.
++    HashMismatch { expected: String, actual: String },
++    Unpack(String),
++    /// The archive unpacked but holds no libjvm.
++    NoLibjvm,
++}
++
++impl fmt::Display for InstallError {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        match self {
++            Self::Io(e) => write!(f, "file error: {e}"),
++            Self::Download(e) => write!(f, "download failed: {e}"),
++            Self::HashMismatch { expected, actual } => {
++                write!(f, "runtime archive hash {actual} is not the pinned {expected}")
++            }
++            Self::Unpack(e) => write!(f, "unpacking failed: {e}"),
++            Self::NoLibjvm => write!(f, "the runtime archive holds no libjvm"),
++        }
++    }
++}
++
++impl std::error::Error for InstallError {}
++
++impl From<std::io::Error> for InstallError {
++    fn from(e: std::io::Error) -> Self {
++        Self::Io(e)
++    }
++}
++
++fn hex(bytes: &[u8]) -> String {
++    bytes.iter().map(|b| format!("{b:02x}")).collect()
++}
++
++/// Streams `reader` into `path`, returning the SHA-256 of what was written.
++fn save_hashed(reader: &mut dyn Read, path: &Path, progress: &mut dyn FnMut(u64)) -> Result<String, InstallError> {
++    let mut out = BufWriter::new(File::create(path)?);
++    let mut hasher = Sha256::new();
++    let mut buf = vec![0u8; 64 * 1024];
++    let mut total = 0u64;
++    loop {
++        let n = reader.read(&mut buf)?;
++        if n == 0 {
++            break;
++        }
++        hasher.update(&buf[..n]);
++        out.write_all(&buf[..n])?;
++        total += n as u64;
++        progress(total);
++    }
++    out.flush()?;
++    Ok(hex(&hasher.finalize()))
++}
++
++/// Installs the archive at `reader` into `dest` (replacing it). Split from the download so tests
++/// can feed a local archive.
++pub fn install_from_reader(
++    reader: &mut dyn Read,
++    expected_sha256: &str,
++    dest: &Path,
++    progress: &mut dyn FnMut(u64),
++) -> Result<(), InstallError> {
++    let parent = dest.parent().ok_or_else(|| InstallError::Unpack("no parent folder".into()))?;
++    fs::create_dir_all(parent)?;
++    let work = parent.join(".runtime-work");
++    let _ = fs::remove_dir_all(&work);
++    fs::create_dir_all(&work)?;
++    let result = (|| {
++        let archive = work.join("runtime.tar.xz");
++        let actual = save_hashed(reader, &archive, progress)?;
++        if !actual.eq_ignore_ascii_case(expected_sha256) {
++            return Err(InstallError::HashMismatch { expected: expected_sha256.to_owned(), actual });
++        }
++        // xz -> tar on disk (the runtime is ~160 MB unpacked), then the tar into a staging folder.
++        let tar_path = work.join("runtime.tar");
++        {
++            let mut input = BufReader::new(File::open(&archive)?);
++            let mut output = BufWriter::new(File::create(&tar_path)?);
++            lzma_rs::xz_decompress(&mut input, &mut output).map_err(|e| InstallError::Unpack(format!("{e:?}")))?;
++            output.flush()?;
++        }
++        let _ = fs::remove_file(&archive);
++        let staged = work.join("runtime");
++        fs::create_dir_all(&staged)?;
++        let mut tar = tar::Archive::new(BufReader::new(File::open(&tar_path)?));
++        tar.set_preserve_permissions(true);
++        tar.unpack(&staged).map_err(|e| InstallError::Unpack(e.to_string()))?;
++        let _ = fs::remove_file(&tar_path);
++        if crate::find_libjvm(&staged).is_none() {
++            return Err(InstallError::NoLibjvm);
++        }
++        let _ = fs::remove_dir_all(dest);
++        fs::rename(&staged, dest)?;
++        Ok(())
++    })();
++    let _ = fs::remove_dir_all(&work);
++    result
++}
++
++/// Downloads `source` and installs it into `dest`. `progress(bytes)` is called as it arrives.
++pub fn install_runtime(source: &RuntimeSource, dest: &Path, progress: &mut dyn FnMut(u64)) -> Result<(), InstallError> {
++    log::info!("downloading the Java runtime from {}", source.url);
++    let response = ureq::get(source.url).call().map_err(|e| InstallError::Download(e.to_string()))?;
++    let mut reader = response.into_reader();
++    install_from_reader(&mut reader, source.sha256, dest, progress)
++}
++
++/// The runtime's home under `app_dir` (installing it first when missing).
++pub fn ensure_runtime(app_dir: &Path, source: &RuntimeSource, progress: &mut dyn FnMut(u64)) -> Result<PathBuf, InstallError> {
++    let dest = app_dir.join("runtime/java25");
++    if crate::find_libjvm(&dest).is_some() {
++        return Ok(dest);
++    }
++    install_runtime(source, &dest, progress)?;
++    Ok(dest)
++}
+diff --git a/crates/horizon-jvm-host/src/lib.rs b/crates/horizon-jvm-host/src/lib.rs
+new file mode 100644
+index 0000000..ac3245e
+--- /dev/null
++++ b/crates/horizon-jvm-host/src/lib.rs
+@@ -0,0 +1,246 @@
++//! The base of Horizon's optional Java bridge: one Java VM inside the game process.
++//!
++//! The runtime (an OpenJDK 25 `JAVA_HOME`) is never linked: `libjvm` is loaded with `dlopen` at
++//! run time, so a build without a runtime still starts and the bridge stays off. That is what
++//! makes it work on Android, where no Java is installed: the app downloads a runtime into its
++//! files directory and hands the folder to [`JvmHost::start`].
++//!
++//! Only one VM can exist per process (a JNI rule), so [`JvmHost::start`] is once-only and
++//! [`JvmHost::global`] returns it afterwards.
++
++#[cfg(feature = "installer")]
++pub mod installer;
++
++use jni::objects::{JObject, JString, JValue};
++use jni::{InitArgsBuilder, JNIEnv, JNIVersion, JavaVM};
++use std::fmt;
++use std::path::{Path, PathBuf};
++use std::sync::OnceLock;
++
++/// How to start the VM.
++#[derive(Clone, Debug)]
++pub struct JvmConfig {
++    /// The runtime's home: the folder that holds `lib/server/libjvm.so` (`.dll`/`.dylib`).
++    pub java_home: PathBuf,
++    /// Jars and class folders the mods and the bridge's own Java side live in.
++    pub classpath: Vec<PathBuf>,
++    /// Maximum heap in MiB (`-Xmx`).
++    pub max_heap_mb: u32,
++    /// Scratch folder for the VM (`java.io.tmpdir`); required on Android, where `/tmp` is absent.
++    pub tmp_dir: Option<PathBuf>,
++    /// Extra raw VM options (`-D...`, `-XX:...`), appended last.
++    pub extra_options: Vec<String>,
++}
++
++impl JvmConfig {
++    pub fn new(java_home: impl Into<PathBuf>) -> Self {
++        Self {
++            java_home: java_home.into(),
++            classpath: Vec::new(),
++            max_heap_mb: 1024,
++            tmp_dir: None,
++            extra_options: Vec::new(),
++        }
++    }
++}
++
++#[derive(Debug)]
++pub enum JvmError {
++    /// No `libjvm` under the runtime folder.
++    NoLibjvm(PathBuf),
++    /// A VM is already running in this process (its settings cannot change).
++    AlreadyStarted,
++    /// The VM refused to start or `libjvm` would not load.
++    Start(String),
++    /// A call into Java failed; carries the Java exception's text when there was one.
++    Call(String),
++}
++
++impl fmt::Display for JvmError {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        match self {
++            Self::NoLibjvm(p) => write!(f, "no libjvm under {}", p.display()),
++            Self::AlreadyStarted => write!(f, "a Java VM is already running in this process"),
++            Self::Start(e) => write!(f, "the Java VM did not start: {e}"),
++            Self::Call(e) => write!(f, "Java call failed: {e}"),
++        }
++    }
++}
++
++impl std::error::Error for JvmError {}
++
++/// Where `libjvm` sits in a runtime folder, if anywhere.
++pub fn find_libjvm(java_home: &Path) -> Option<PathBuf> {
++    let name = if cfg!(windows) {
++        "jvm.dll"
++    } else if cfg!(target_os = "macos") {
++        "libjvm.dylib"
++    } else {
++        "libjvm.so"
++    };
++    let mut dirs = vec![
++        java_home.join("lib/server"),
++        java_home.join("bin/server"),
++        java_home.join("lib/client"),
++        java_home.join("jre/lib/server"),
++    ];
++    for arch in ["aarch64", "amd64", "arm", "i386"] {
++        dirs.push(java_home.join("lib").join(arch).join("server"));
++        dirs.push(java_home.join("jre/lib").join(arch).join("server"));
++    }
++    dirs.into_iter().map(|d| d.join(name)).find(|p| p.is_file())
++}
++
++/// Finds an installed runtime: `$HORIZON_JAVA_HOME`, then `<app_dir>/runtime/java25` (where the
++/// Android app downloads it), then `$JAVA_HOME`.
++pub fn find_runtime(app_dir: Option<&Path>) -> Option<PathBuf> {
++    let mut candidates: Vec<PathBuf> = Vec::new();
++    if let Some(p) = std::env::var_os("HORIZON_JAVA_HOME") {
++        candidates.push(p.into());
++    }
++    if let Some(dir) = app_dir {
++        candidates.push(dir.join("runtime/java25"));
++    }
++    if let Some(p) = std::env::var_os("JAVA_HOME") {
++        candidates.push(p.into());
++    }
++    candidates.into_iter().find(|p| find_libjvm(p).is_some())
++}
++
++/// The one Java VM of this process.
++pub struct JvmHost {
++    vm: JavaVM,
++}
++
++static HOST: OnceLock<JvmHost> = OnceLock::new();
++
++impl JvmHost {
++    /// Starts the VM. Succeeds at most once per process.
++    pub fn start(config: &JvmConfig) -> Result<&'static JvmHost, JvmError> {
++        if HOST.get().is_some() {
++            return Err(JvmError::AlreadyStarted);
++        }
++        let libjvm = find_libjvm(&config.java_home)
++            .ok_or_else(|| JvmError::NoLibjvm(config.java_home.clone()))?;
++
++        let sep = if cfg!(windows) { ";" } else { ":" };
++        let classpath = config
++            .classpath
++            .iter()
++            .map(|p| p.to_string_lossy().into_owned())
++            .collect::<Vec<_>>()
++            .join(sep);
++
++        let mut args = InitArgsBuilder::new()
++            .version(JNIVersion::V8)
++            .ignore_unrecognized(true)
++            .option(format!("-Xmx{}m", config.max_heap_mb))
++            .option(format!("-Djava.home={}", config.java_home.display()))
++            .option("-Xrs") // leave signals to the game process
++            .option("-Djava.awt.headless=true");
++        if !classpath.is_empty() {
++            args = args.option(format!("-Djava.class.path={classpath}"));
++        }
++        if let Some(tmp) = &config.tmp_dir {
++            args = args.option(format!("-Djava.io.tmpdir={}", tmp.display()));
++        }
++        for o in &config.extra_options {
++            args = args.option(o.as_str());
++        }
++        let args = args.build().map_err(|e| JvmError::Start(e.to_string()))?;
++
++        log::info!("starting the Java VM from {}", libjvm.display());
++        let vm = JavaVM::with_libjvm(args, || Ok(libjvm.clone()))
++            .map_err(|e| JvmError::Start(e.to_string()))?;
++        HOST.set(JvmHost { vm }).map_err(|_| JvmError::AlreadyStarted)?;
++        Ok(HOST.get().expect("just set"))
++    }
++
++    /// The running VM, once started.
++    pub fn global() -> Option<&'static JvmHost> {
++        HOST.get()
++    }
++
++    /// Runs `f` on the calling thread attached to the VM (the thread stays attached).
++    pub fn with_env<R>(
++        &self,
++        f: impl FnOnce(&mut JNIEnv) -> Result<R, jni::errors::Error>,
++    ) -> Result<R, JvmError> {
++        let mut env = self
++            .vm
++            .attach_current_thread_permanently()
++            .map_err(|e| JvmError::Call(e.to_string()))?;
++        match f(&mut env) {
++            Ok(v) => Ok(v),
++            Err(e) => Err(JvmError::Call(take_exception(&mut env).unwrap_or_else(|| e.to_string()))),
++        }
++    }
++
++    /// Calls `static void class.method()`. `class` uses `/` separators.
++    pub fn call_static_void(&self, class: &str, method: &str) -> Result<(), JvmError> {
++        self.with_env(|env| {
++            env.call_static_method(class, method, "()V", &[])?;
++            Ok(())
++        })
++    }
++
++    /// Calls `static String class.method()`.
++    pub fn call_static_string(&self, class: &str, method: &str) -> Result<String, JvmError> {
++        self.with_env(|env| {
++            let v = env.call_static_method(class, method, "()Ljava/lang/String;", &[])?;
++            let obj: JObject = v.l()?;
++            let s: String = env.get_string(&JString::from(obj))?.into();
++            Ok(s)
++        })
++    }
++
++    /// `System.getProperty(key)`, or `None` when unset.
++    pub fn system_property(&self, key: &str) -> Result<Option<String>, JvmError> {
++        self.with_env(|env| {
++            let k = env.new_string(key)?;
++            let v = env.call_static_method(
++                "java/lang/System",
++                "getProperty",
++                "(Ljava/lang/String;)Ljava/lang/String;",
++                &[JValue::Object(&k)],
++            )?;
++            let obj: JObject = v.l()?;
++            if obj.is_null() {
++                return Ok(None);
++            }
++            let s: String = env.get_string(&JString::from(obj))?.into();
++            Ok(Some(s))
++        })
++    }
++
++    /// Calls `public static void class.main(String[])`.
++    pub fn run_main(&self, class: &str, args: &[&str]) -> Result<(), JvmError> {
++        self.with_env(|env| {
++            let string_class = env.find_class("java/lang/String")?;
++            let empty = env.new_string("")?;
++            let array = env.new_object_array(args.len() as i32, string_class, empty)?;
++            for (i, a) in args.iter().enumerate() {
++                let s = env.new_string(*a)?;
++                env.set_object_array_element(&array, i as i32, s)?;
++            }
++            env.call_static_method(class, "main", "([Ljava/lang/String;)V", &[JValue::Object(&array)])?;
++            Ok(())
++        })
++    }
++}
++
++/// The pending Java exception as text (and clears it), if one is pending.
++fn take_exception(env: &mut JNIEnv) -> Option<String> {
++    if !env.exception_check().unwrap_or(false) {
++        return None;
++    }
++    let ex = env.exception_occurred().ok()?;
++    env.exception_clear().ok()?;
++    let obj = env
++        .call_method(&ex, "toString", "()Ljava/lang/String;", &[])
++        .and_then(|v| v.l())
++        .ok()?;
++    let jstr = JString::from(obj);
++    let text: Option<String> = env.get_string(&jstr).ok().map(String::from);
++    text
++}
+diff --git a/crates/horizon-jvm-host/tests/host.rs b/crates/horizon-jvm-host/tests/host.rs
+new file mode 100644
+index 0000000..990a100
+--- /dev/null
++++ b/crates/horizon-jvm-host/tests/host.rs
+@@ -0,0 +1,50 @@
++//! Starts a real VM and calls into Java. Skipped when no JDK with `javac` is installed.
++use horizon_jvm_host::{find_runtime, JvmConfig, JvmHost};
++use std::process::Command;
++
++#[test]
++fn starts_a_vm_and_calls_java() {
++    let Some(home) = find_runtime(None).or_else(|| {
++        let p = std::path::PathBuf::from("/usr/lib/jvm/default-java");
++        p.exists().then_some(p)
++    }) else {
++        eprintln!("skipped: no Java runtime");
++        return;
++    };
++    let dir = std::env::temp_dir().join(format!("hjh-test-{}", std::process::id()));
++    std::fs::create_dir_all(&dir).unwrap();
++    std::fs::write(
++        dir.join("Hello.java"),
++        r#"public class Hello {
++            public static String answer() { return "horizon-bridge " + System.getProperty("java.specification.version"); }
++            public static void ping() { System.setProperty("hjh.pinged", "yes"); }
++            public static void boom() { throw new IllegalStateException("kaboom"); }
++            public static void main(String[] a) { System.setProperty("hjh.args", String.join(",", a)); }
++        }"#,
++    )
++    .unwrap();
++    let javac = home.join("bin/javac");
++    let ok = Command::new(javac).arg("-d").arg(&dir).arg(dir.join("Hello.java")).status();
++    if !ok.map(|s| s.success()).unwrap_or(false) {
++        eprintln!("skipped: no javac");
++        return;
++    }
++
++    let mut cfg = JvmConfig::new(&home);
++    cfg.classpath.push(dir.clone());
++    cfg.max_heap_mb = 256;
++    let host = JvmHost::start(&cfg).expect("vm starts");
++    assert!(JvmHost::start(&cfg).is_err(), "second start must be refused");
++
++    let a = host.call_static_string("Hello", "answer").unwrap();
++    assert!(a.starts_with("horizon-bridge "), "{a}");
++    host.call_static_void("Hello", "ping").unwrap();
++    host.run_main("Hello", &["a", "b"]).unwrap();
++    assert_eq!(host.system_property("hjh.pinged").unwrap().as_deref(), Some("yes"));
++    assert_eq!(host.system_property("hjh.args").unwrap().as_deref(), Some("a,b"));
++    assert_eq!(host.system_property("hjh.absent").unwrap(), None);
++    let err = host.call_static_void("Hello", "boom").unwrap_err().to_string();
++    assert!(err.contains("kaboom"), "exception text lost: {err}");
++    // The thread must still be usable after an exception.
++    assert!(host.call_static_string("Hello", "answer").is_ok());
++}
+diff --git a/crates/horizon-jvm-host/tests/installer.rs b/crates/horizon-jvm-host/tests/installer.rs
+new file mode 100644
+index 0000000..24b43c2
+--- /dev/null
++++ b/crates/horizon-jvm-host/tests/installer.rs
+@@ -0,0 +1,48 @@
++#![cfg(feature = "installer")]
++use horizon_jvm_host::{find_libjvm, installer};
++use std::fs::File;
++
++/// Set to a local copy of the pinned archive to run this test; it is skipped otherwise.
++fn archive() -> Option<String> {
++    std::env::var("HORIZON_TEST_JRE_ARCHIVE").ok().filter(|p| std::path::Path::new(p).exists())
++}
++
++#[test]
++fn installs_the_pinned_runtime_and_refuses_a_wrong_hash() {
++    let Some(ARCHIVE) = archive() else {
++        eprintln!("skipped: HORIZON_TEST_JRE_ARCHIVE not set");
++        return;
++    };
++    let base = std::env::temp_dir().join(format!("hjh-inst-{}", std::process::id()));
++    let dest = base.join("runtime/java25");
++
++    // Wrong hash: refused, nothing installed, work folder cleaned.
++    let mut f = File::open(&ARCHIVE).unwrap();
++    let err = installer::install_from_reader(&mut f, &"0".repeat(64), &dest, &mut |_| {}).unwrap_err();
++    assert!(matches!(err, installer::InstallError::HashMismatch { .. }), "{err}");
++    assert!(!dest.exists());
++    assert!(!base.join("runtime/.runtime-work").exists());
++
++    // Garbage with its own correct hash: unpack fails cleanly.
++    let junk = b"not an xz file".to_vec();
++    let junk_hash = {
++        use sha2::{Digest, Sha256};
++        Sha256::digest(&junk).iter().map(|b| format!("{b:02x}")).collect::<String>()
++    };
++    let err = installer::install_from_reader(&mut &junk[..], &junk_hash, &dest, &mut |_| {}).unwrap_err();
++    assert!(matches!(err, installer::InstallError::Unpack(_)), "{err}");
++    assert!(!dest.exists());
++
++    // The real archive, pinned hash.
++    let mut f = File::open(&ARCHIVE).unwrap();
++    let mut seen = 0;
++    installer::install_from_reader(&mut f, installer::OPENJDK25_ANDROID_ARM64.sha256, &dest, &mut |n| seen = n).unwrap();
++    assert!(seen > 30_000_000);
++    let libjvm = find_libjvm(&dest).expect("libjvm after install");
++    assert!(libjvm.ends_with("lib/server/libjvm.so"));
++    assert!(dest.join("lib/modules").is_file());
++    // ensure_runtime is a no-op once installed (no network touched).
++    let home = installer::ensure_runtime(&base, &installer::OPENJDK25_ANDROID_ARM64, &mut |_| {}).unwrap();
++    assert_eq!(home, dest);
++    let _ = std::fs::remove_dir_all(&base);
++}
+diff --git a/docs/java-bridge-android.md b/docs/java-bridge-android.md
+new file mode 100644
+index 0000000..bbcd232
+--- /dev/null
++++ b/docs/java-bridge-android.md
+@@ -0,0 +1,30 @@
++# Java bridge on Android (experimental)
++
++Opt-in build feature `java-mods`. With it, the app can host one in-process Java VM (OpenJDK 25),
++the base for running Fabric 26.3 mods the way the desktop Java bridge
++(`iaxivers/horizon-java-bridge`, crate `horizon-jvm`) does. **Today this only starts the VM.**
++The mod loader, the Fabric API and the link to the game world are not ported yet.
++
++## What is in
++
++- `crates/horizon-jvm-host`: starts the VM by `dlopen`-ing `libjvm` (nothing is linked, so an
++  APK without a runtime still runs), calls static Java methods, reports Java exceptions as text.
++  One VM per process. Tested on Linux against a real JDK (`cargo test -p horizon-jvm-host`).
++- Feature `installer`: downloads the pinned runtime, checks its SHA-256, unpacks it.
++  `HORIZON_TEST_JRE_ARCHIVE=<local .tar.xz>` also runs its test.
++- `horizon-android` feature `java-mods`, started from `android_main.rs` on its own thread.
++- `tools/android_build.py --java-mods` (and the `java_mods` input of the *Android source checks*
++  workflow) also packs the NDK's `libc++_shared.so`, which the runtime needs and does not carry.
++
++## What happens at run time
++
++1. First start: downloads `jre25-arm64-20260918-release.tar.xz` (about 38 MB), refuses it unless
++   its SHA-256 is the pinned one, unpacks to `files/runtime/java25` (about 160 MB).
++2. Starts the VM with `files/java-mods/*.jar` on the class path and logs
++   `Java bridge: VM up, Java 25.0.5`. Any failure only logs `Java bridge: ...`.
++3. arm64 only: OpenJDK 25 has no 32-bit Android build.
++
++## Not verified
++
++Nothing here has run on a phone yet. The open questions are whether this runtime's `libjvm` loads
++next to ART in the game process, and how much memory the VM leaves the game.
+diff --git a/tools/android_build.py b/tools/android_build.py
+index ed2d68c..1a2cb45 100644
+--- a/tools/android_build.py
++++ b/tools/android_build.py
+@@ -104,6 +104,7 @@ def main():
+     parser.add_argument('--rust-only', action='store_true', help='Build the Rust host without touching shared APK staging')
+     parser.add_argument('--release-candidate', action='store_true', help='Build a non-debuggable candidate and audit privacy; this does not authorize redistribution of bundled game resources')
+     parser.add_argument('--public', action='store_true', help='Distribution APK: generated tables only; original resources download from Mojang')
++    parser.add_argument('--java-mods', action='store_true', help='Build the optional Java bridge (feature java-mods; 64-bit ABIs only)')
+     parser.add_argument('--dev-build', help='Public, non-debuggable dev channel label (separate .dev package)')
+     parser.add_argument('--dev-version-code', type=int, help='Monotonically increasing dev channel version code')
+     parser.add_argument('--profile', choices=['release', 'fast', 'dev'], help='Public/candidate builds default to release (ThinLTO); local builds default to optimized fast')
+@@ -143,6 +144,10 @@ def main():
+     legacy = args.abi in ('armeabi-v7a', 'x86')
+     min_sdk = 27 if legacy else 28
+     features = ['--no-default-features', '--features', 'audio'] if legacy else []
++    if args.java_mods:
++        if legacy:
++            parser.error('--java-mods needs a 64-bit ABI (arm64-v8a or x86_64): OpenJDK 25 has no 32-bit Android build')
++        features = ['--features', 'java-mods']
+     manifests = [(['-p', 'horizon-android'], features)]
+     environment = dict(os.environ)
+     environment['PATH'] = os.pathsep.join([str(ndk / 'bin'), str(args.java_home / 'bin'), environment['PATH']])
+@@ -190,6 +195,14 @@ def main():
+     staging = ROOT / '.local/android/gradle-jni' / args.abi
+     staging.mkdir(parents=True, exist_ok=True)
+     (staging / 'libhorizon_android_native.so').unlink(missing_ok=True)
++    # OpenJDK for Android links against the NDK's shared libc++; the app must carry it (the runtime does not).
++    libcxx = staging / 'libc++_shared.so'
++    libcxx.unlink(missing_ok=True)
++    if args.java_mods:
++        source = ndk / 'sysroot/usr/lib' / target / 'libc++_shared.so'
++        if not source.is_file():
++            raise FileNotFoundError(source)
++        shutil.copyfile(source, libcxx)
+     for name in ('libhorizon_android.so',):
+         library = target_dir / target / ('debug' if args.profile == 'dev' else args.profile) / name
+         if not library.is_file():
