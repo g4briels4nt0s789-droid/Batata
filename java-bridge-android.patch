@@ -1444,8 +1444,42 @@ index 0000000..c03b08f
 +3. Logs `Java bridge: Fabric: <id> <version>` for every mod, then `proof horizon_hello ran=yes`.
 +4. If a start never finishes (crash or freeze), the next start skips the bridge once.
 +5. arm64 only. Any failure only logs; the game starts as usual.
+diff --git a/tests/test_android_release_audit.py b/tests/test_android_release_audit.py
+index 567f6db..ee76f93 100644
+--- a/tests/test_android_release_audit.py
++++ b/tests/test_android_release_audit.py
+@@ -71,6 +71,29 @@ class ReleaseAuditTests(unittest.TestCase):
+     def test_androidx_build_profiles_are_allowed(self):
+         self.assertEqual(self.inspect(extra={'assets/dexopt/baseline.prof': b'compiled profile'})['findings'], [])
+ 
++    def test_java_bridge_assets_require_the_feature_and_remain_content_scanned(self):
++        files = {
++            'AndroidManifest.xml': b'test manifest',
++            'assets/engine-data.zip': archive({'blocks.json': b'{}'}),
++            'assets/bedrock-controls.zip': archive({'LICENSE.md': b'license'}),
++            'assets/java/horizon-bridge.jar': b'bridge bytecode',
++            'assets/java/horizon-hello.jar': b'hello bytecode',
++        }
++        with tempfile.TemporaryDirectory() as folder:
++            path = Path(folder) / 'test.apk'
++            path.write_bytes(archive(files))
++            self.assertEqual(
++                {finding['kind'] for finding in audit.inspect_payload(path)['findings']},
++                {'unexpected_asset'},
++            )
++            self.assertEqual(audit.inspect_payload(path, java_mods=True)['findings'], [])
++            files['assets/java/horizon-hello.jar'] = b'ghp_' + b'X' * 36
++            path.write_bytes(archive(files))
++            self.assertEqual(
++                {finding['kind'] for finding in audit.inspect_payload(path, java_mods=True)['findings']},
++                {'github_token'},
++            )
++
+     def test_nested_player_data_and_unexpected_asset_are_rejected(self):
+         report = self.inspect({'profiles/account.json': b'{}'}, {'assets/settings.json': b'{}'})
+         self.assertEqual({f['kind'] for f in report['findings']}, {'private_file', 'unexpected_asset'})
 diff --git a/tools/android_build.py b/tools/android_build.py
-index ed2d68c..3241012 100644
+index ed2d68c..eb40bc6 100644
 --- a/tools/android_build.py
 +++ b/tools/android_build.py
 @@ -93,6 +93,46 @@ def engine_data(public=False):
@@ -1539,3 +1573,68 @@ index ed2d68c..3241012 100644
      controls = ROOT / '.local/android/bedrock-controls.zip'
      if not args.public and not controls.is_file():
          import sys
+@@ -234,7 +290,7 @@ def main():
+     run([*signer, 'verify', '--verbose', apk])
+     if args.release_candidate:
+         import sys
+-        run([sys.executable, ROOT / 'tools/check_android_release.py', apk, '--aapt2', tools / ('aapt2' + suffix), *(['--public'] if args.public else []), *(['--app-id', 'dev.horizon.android.dev'] if args.dev_build else [])], cwd=ROOT)
++        run([sys.executable, ROOT / 'tools/check_android_release.py', apk, '--aapt2', tools / ('aapt2' + suffix), *(['--public'] if args.public else []), *(['--java-mods'] if args.java_mods else []), *(['--app-id', 'dev.horizon.android.dev'] if args.dev_build else [])], cwd=ROOT)
+     print(f'APK: {apk}', flush=True)
+ 
+ 
+diff --git a/tools/check_android_release.py b/tools/check_android_release.py
+index 4c4b508..381138b 100644
+--- a/tools/check_android_release.py
++++ b/tools/check_android_release.py
+@@ -22,6 +22,7 @@ FONT_ASSETS = {
+     'assets/fonts/Monocraft-SemiBold.ttf',
+     'assets/fonts/Monocraft-Bold.ttf',
+ }
++JAVA_ASSETS = {'assets/java/horizon-bridge.jar', 'assets/java/horizon-hello.jar'}
+ PRIVATE_PARTS = {'accounts', 'accounts.json', 'session.json', 'session-file.json',
+                  'control.json', 'servers.dat', 'level.dat', 'options.txt',
+                  'android-launch.json', 'android-launcher.json', 'saves', 'profiles',
+@@ -37,7 +38,7 @@ PATTERNS = {
+ }
+ 
+ 
+-def inspect_payload(path, public=False):
++def inspect_payload(path, public=False, java_mods=False):
+     findings = []
+     totals = {'entries': 0, 'uncompressed_bytes': 0}
+ 
+@@ -63,7 +64,10 @@ def inspect_payload(path, public=False):
+                 raise ValueError('APK exceeds audit decompression limits')
+             if any(part.lower() in PRIVATE_PARTS for part in parts) or PurePosixPath(name).suffix.lower() in PRIVATE_SUFFIXES:
+                 findings.append({'path': full, 'kind': 'private_file'})
+-            if depth == 0 and name.startswith('assets/') and name not in ASSETS | BUILD_ASSETS | LICENSE_ASSETS | FONT_ASSETS:
++            allowed_assets = ASSETS | BUILD_ASSETS | LICENSE_ASSETS | FONT_ASSETS
++            if java_mods:
++                allowed_assets |= JAVA_ASSETS
++            if depth == 0 and name.startswith('assets/') and name not in allowed_assets:
+                 findings.append({'path': full, 'kind': 'unexpected_asset'})
+             data = archive.read(entry)
+             for kind, pattern in PATTERNS.items():
+@@ -88,8 +92,8 @@ def inspect_payload(path, public=False):
+     return {**totals, 'findings': findings}
+ 
+ 
+-def audit(path, aapt2, public=False, app_id='com.goydevv.horizon'):
+-    report = inspect_payload(path, public)
++def audit(path, aapt2, public=False, app_id='com.goydevv.horizon', java_mods=False):
++    report = inspect_payload(path, public, java_mods)
+     badging = subprocess.check_output([str(aapt2), 'dump', 'badging', str(path)], text=True)
+     if f"package: name='{app_id}'" not in badging:
+         raise ValueError('Unexpected Android package identity')
+@@ -112,9 +116,10 @@ def main():
+     parser.add_argument('--aapt2', required=True, type=Path)
+     parser.add_argument('--report', type=Path)
+     parser.add_argument('--public', action='store_true')
++    parser.add_argument('--java-mods', action='store_true')
+     parser.add_argument('--app-id', choices=['com.goydevv.horizon', 'com.goydevv.horizon.dev', 'dev.horizon.android', 'dev.horizon.android.dev'], default='com.goydevv.horizon')
+     args = parser.parse_args()
+-    report = audit(args.apk, args.aapt2, args.public, args.app_id)
++    report = audit(args.apk, args.aapt2, args.public, args.app_id, args.java_mods)
+     if args.report:
+         args.report.write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8')
+     print(json.dumps(report, indent=2))
