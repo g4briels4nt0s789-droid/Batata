@@ -63,7 +63,7 @@ index e6b738c..ff679ce 100644
  
  [lints]
 diff --git a/crates/horizon-client/src/android_main.rs b/crates/horizon-client/src/android_main.rs
-index 0aacf3f..446c981 100644
+index 0aacf3f..49bd123 100644
 --- a/crates/horizon-client/src/android_main.rs
 +++ b/crates/horizon-client/src/android_main.rs
 @@ -216,6 +216,8 @@ fn android_main(app: AndroidApp) {
@@ -75,7 +75,7 @@ index 0aacf3f..446c981 100644
      if let Err(error) = diagnostics::initialize(&home, serde_json::json!({})) {
          log::error!("Cannot initialize local diagnostics: {error}");
      }
-@@ -289,3 +291,78 @@ fn android_main(app: AndroidApp) {
+@@ -289,3 +291,206 @@ fn android_main(app: AndroidApp) {
      drop(launcher);
      drop(_exit_guard);
  }
@@ -106,6 +106,34 @@ index 0aacf3f..446c981 100644
 +        }
 +    }
 +
++    /// The bridge's Java sources, written under `<files>/java-proof/src` and compiled by the
++    /// runtime's own `javac` (the runtime carries `jdk.compiler`), so the build needs no Java step.
++    /// `FabricProof` checks the loader's jars; `ModLoader` is Horizon's reader of Fabric mods;
++    /// `TestMod` is a mod with no game dependency that the bridge packs and loads as a real jar.
++    const PROOF_SOURCES: [(&str, &str); 5] = [
++        ("horizon/proof/ProofMod.java", include_str!("java_proof/ProofMod.java")),
++        ("horizon/proof/FabricProof.java", include_str!("java_proof/FabricProof.java")),
++        ("horizon/loader/Json.java", include_str!("java_proof/Json.java")),
++        ("horizon/loader/ModLoader.java", include_str!("java_proof/ModLoader.java")),
++        ("horizon/testmod/TestMod.java", include_str!("java_proof/TestMod.java")),
++    ];
++
++    /// A heap that leaves the game its memory: an eighth of the phone's RAM, 384 to 1024 MiB.
++    fn heap_mb() -> u32 {
++        let kb = std::fs::read_to_string("/proc/meminfo")
++            .ok()
++            .and_then(|s| {
++                s.lines()
++                    .find(|l| l.starts_with("MemTotal:"))
++                    .and_then(|l| l.split_whitespace().nth(1)?.parse::<u64>().ok())
++            })
++            .unwrap_or(0);
++        if kb == 0 {
++            return 512;
++        }
++        ((kb / 1024 / 8) as u32).clamp(384, 1024)
++    }
++
 +    fn run(home: &Path) -> Result<(), String> {
 +        let runtime = match find_runtime(Some(home)) {
 +            Some(runtime) => runtime,
@@ -113,26 +141,126 @@ index 0aacf3f..446c981 100644
 +        };
 +        let mods_dir = home.join("java-mods");
 +        let tmp_dir = home.join("java-tmp");
++        let proof_dir = home.join("java-proof");
++        let proof_classes = proof_dir.join("classes");
 +        let _ = std::fs::create_dir_all(&mods_dir);
 +        let _ = std::fs::create_dir_all(&tmp_dir);
-+        let mut jars: Vec<PathBuf> = std::fs::read_dir(&mods_dir)
++        let _ = std::fs::create_dir_all(&proof_classes);
++
++        // Fabric Loader's jars (pinned by SHA-256). A failure here only skips the proof.
++        let fabric_jars = match horizon_jvm_host::fabric::ensure_fabric_loader(home, &mut |line| {
++            log::info!("Java bridge: Fabric Loader: {line}");
++        }) {
++            Ok(jars) => jars,
++            Err(e) => {
++                log::error!("Java bridge: Fabric Loader jars not available: {e}");
++                Vec::new()
++            }
++        };
++
++        let mut mod_jars: Vec<PathBuf> = std::fs::read_dir(&mods_dir)
 +            .map(|d| d.flatten().map(|e| e.path()).collect())
 +            .unwrap_or_default();
-+        jars.retain(|p| p.extension().is_some_and(|x| x == "jar"));
-+        jars.sort();
++        mod_jars.retain(|p| p.extension().is_some_and(|x| x == "jar"));
++        mod_jars.sort();
++
 +        let mut config = JvmConfig::new(runtime);
-+        config.classpath = jars;
++        config.classpath.extend(fabric_jars.iter().cloned());
++        config.classpath.push(proof_classes.clone());
++        config.classpath.extend(mod_jars.iter().cloned());
++        let testmods_dir = proof_dir.join("testmods");
++        config.extra_options.push(format!(
++            "-Dhorizon.mods.dirs={}:{}",
++            mods_dir.display(),
++            testmods_dir.display()
++        ));
++        config.extra_options.push(format!("-Dhorizon.tmp.dir={}", tmp_dir.display()));
++        config.extra_options.push(format!("-Dhorizon.proof.classes={}", proof_classes.display()));
++        config.extra_options.push(format!("-Dhorizon.proof.testmods={}", testmods_dir.display()));
 +        config.tmp_dir = Some(tmp_dir);
-+        config.max_heap_mb = 1024;
++        config.max_heap_mb = heap_mb();
 +        // A phone has no use for G1's footprint.
 +        config.extra_options.push("-XX:+UseSerialGC".into());
 +        let host = JvmHost::start(&config).map_err(|e| e.to_string())?;
 +        let version = host.system_property("java.version").map_err(|e| e.to_string())?;
 +        log::info!(
-+            "Java bridge: VM up, Java {} ({} mod jars on the classpath)",
++            "Java bridge: VM up, Java {} (heap {} MB, {} Fabric jars, {} mod jars)",
 +            version.unwrap_or_default(),
-+            config.classpath.len()
++            config.max_heap_mb,
++            fabric_jars.len(),
++            mod_jars.len()
 +        );
++
++        if fabric_jars.is_empty() {
++            return Ok(());
++        }
++        fabric_proof(host, &proof_dir, &proof_classes, &fabric_jars)
++    }
++
++    /// Compiles the proof against Fabric Loader's jars inside the VM, then runs it.
++    fn fabric_proof(host: &JvmHost, proof_dir: &Path, classes: &Path, fabric_jars: &[PathBuf]) -> Result<(), String> {
++        let src_dir = proof_dir.join("src");
++        let mut sources: Vec<String> = Vec::new();
++        for (name, text) in PROOF_SOURCES {
++            let path = src_dir.join(name);
++            if let Some(parent) = path.parent() {
++                std::fs::create_dir_all(parent).map_err(|e| format!("proof sources: {e}"))?;
++            }
++            std::fs::write(&path, text).map_err(|e| format!("proof sources: {e}"))?;
++            sources.push(path.to_string_lossy().into_owned());
++        }
++        let class_path = fabric_jars.iter().map(|p| p.to_string_lossy().into_owned()).collect::<Vec<_>>().join(":");
++        let javac_log = proof_dir.join("javac.log");
++        let _ = std::fs::remove_file(&javac_log);
++        let mut args: Vec<String> = vec![
++            "-proc:none".into(),
++            "-nowarn".into(),
++            "-cp".into(),
++            class_path,
++            "-d".into(),
++            classes.to_string_lossy().into_owned(),
++            "-Xstdout".into(),
++            javac_log.to_string_lossy().into_owned(),
++        ];
++        args.extend(sources);
++        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
++        let code = host
++            .call_static_int_strings("com/sun/tools/javac/Main", "compile", &arg_refs)
++            .map_err(|e| format!("Fabric proof: cannot run javac: {e}"))?;
++        if code != 0 {
++            let output = std::fs::read_to_string(&javac_log).unwrap_or_default();
++            return Err(format!("Fabric proof: javac exited {code}: {}", output.trim()));
++        }
++        let report = host
++            .call_static_string("horizon/proof/FabricProof", "run")
++            .map_err(|e| format!("Fabric proof: {e}"))?;
++        for line in report.lines() {
++            log::info!("Java bridge: Fabric proof: {line}");
++        }
++        let failed = report.lines().filter(|l| l.starts_with("FAIL")).count();
++        if failed == 0 {
++            log::info!("Java bridge: Fabric proof passed");
++        } else {
++            log::error!("Java bridge: Fabric proof: {failed} check(s) failed");
++        }
++
++        // Step 2: Horizon's own Fabric mod loader, on the mods in `java-mods` and on the test mod.
++        let packed = host
++            .call_static_string("horizon/loader/ModLoader", "prepareTestMod")
++            .map_err(|e| format!("mod loader: {e}"))?;
++        log::info!("Java bridge: Fabric mods: {packed}");
++        let report = host
++            .call_static_string("horizon/loader/ModLoader", "run")
++            .map_err(|e| format!("mod loader: {e}"))?;
++        for line in report.lines() {
++            log::info!("Java bridge: Fabric mods: {line}");
++        }
++        let init = host.system_property("horizon.testmod.initialized").ok().flatten();
++        if init.as_deref() == Some("yes") {
++            log::info!("Java bridge: Fabric mods: test mod ran through the mod loader");
++        } else {
++            log::error!("Java bridge: Fabric mods: test mod did not run");
++        }
 +        Ok(())
 +    }
 +
@@ -152,6 +280,648 @@ index 0aacf3f..446c981 100644
 +    #[cfg(not(target_arch = "aarch64"))]
 +    fn install(_home: &Path) -> Result<PathBuf, String> {
 +        Err("no Java 25 runtime is published for this CPU (arm64 only)".into())
++    }
++}
+diff --git a/crates/horizon-client/src/java_proof/FabricProof.java b/crates/horizon-client/src/java_proof/FabricProof.java
+new file mode 100644
+index 0000000..814e4ff
+--- /dev/null
++++ b/crates/horizon-client/src/java_proof/FabricProof.java
+@@ -0,0 +1,70 @@
++package horizon.proof;
++
++import java.io.InputStream;
++import java.util.ArrayList;
++import java.util.List;
++import org.objectweb.asm.ClassReader;
++import org.objectweb.asm.ClassWriter;
++
++/**
++ * Step 1 of the Fabric proof. Checks, inside the phone's VM, that Fabric Loader's jars load, that
++ * ASM (which Fabric uses to transform classes) works, and that a mod's {@code onInitialize} runs.
++ * It does not boot Knot yet: that needs a game provider. Every line of the result starts with
++ * {@code ok} or {@code FAIL}.
++ */
++public final class FabricProof {
++    private FabricProof() {}
++
++    public static String run() {
++        List<String> out = new ArrayList<>();
++        ClassLoader loader = FabricProof.class.getClassLoader();
++
++        String[] names = {
++            "net.fabricmc.loader.api.FabricLoader",
++            "net.fabricmc.api.ModInitializer",
++            "net.fabricmc.loader.impl.FabricLoaderImpl",
++            "net.fabricmc.loader.impl.launch.knot.Knot",
++            "net.fabricmc.loader.impl.metadata.ModMetadataParser",
++            "org.spongepowered.asm.mixin.Mixins",
++            "org.objectweb.asm.commons.ClassRemapper",
++        };
++        for (String name : names) {
++            try {
++                Class.forName(name, false, loader);
++                out.add("ok class " + name);
++            } catch (Throwable t) {
++                out.add("FAIL class " + name + ": " + t);
++            }
++        }
++
++        try {
++            Class.forName("net.fabricmc.loader.impl.launch.knot.Knot", true, loader);
++            out.add("ok Knot initialized");
++        } catch (Throwable t) {
++            out.add("FAIL Knot initialization: " + t);
++        }
++
++        try (InputStream in = FabricProof.class.getResourceAsStream("FabricProof.class")) {
++            byte[] original = in.readAllBytes();
++            ClassReader reader = new ClassReader(original);
++            ClassWriter writer = new ClassWriter(0);
++            reader.accept(writer, 0);
++            byte[] copy = writer.toByteArray();
++            boolean same = copy.length == original.length;
++            out.add((same ? "ok" : "FAIL") + " ASM round trip of " + reader.getClassName() + ": "
++                + original.length + " -> " + copy.length + " bytes");
++        } catch (Throwable t) {
++            out.add("FAIL ASM round trip: " + t);
++        }
++
++        try {
++            new ProofMod().onInitialize();
++            boolean ran = "yes".equals(System.getProperty(ProofMod.PROPERTY));
++            out.add((ran ? "ok" : "FAIL") + " ModInitializer.onInitialize ran");
++        } catch (Throwable t) {
++            out.add("FAIL ModInitializer.onInitialize: " + t);
++        }
++
++        return String.join("\n", out);
++    }
++}
+diff --git a/crates/horizon-client/src/java_proof/Json.java b/crates/horizon-client/src/java_proof/Json.java
+new file mode 100644
+index 0000000..a02f0b8
+--- /dev/null
++++ b/crates/horizon-client/src/java_proof/Json.java
+@@ -0,0 +1,157 @@
++package horizon.loader;
++
++import java.util.ArrayList;
++import java.util.LinkedHashMap;
++import java.util.List;
++import java.util.Map;
++
++/** A small JSON reader for {@code fabric.mod.json} (Fabric allows comments in it). */
++final class Json {
++    private final String s;
++    private int i;
++
++    private Json(String s) {
++        this.s = s;
++    }
++
++    static Object parse(String text) {
++        Json json = new Json(text);
++        json.ws();
++        Object value = json.value();
++        json.ws();
++        if (json.i != json.s.length()) throw json.err("unexpected data after the value");
++        return value;
++    }
++
++    private IllegalArgumentException err(String message) {
++        return new IllegalArgumentException(message + " (at character " + i + ")");
++    }
++
++    private void ws() {
++        while (i < s.length()) {
++            char c = s.charAt(i);
++            if (c == ' ' || c == '\n' || c == '\r' || c == '\t' || c == '\uFEFF') {
++                i++;
++            } else if (c == '/' && i + 1 < s.length() && s.charAt(i + 1) == '/') {
++                while (i < s.length() && s.charAt(i) != '\n') i++;
++            } else if (c == '/' && i + 1 < s.length() && s.charAt(i + 1) == '*') {
++                int end = s.indexOf("*/", i + 2);
++                if (end < 0) throw err("unterminated comment");
++                i = end + 2;
++            } else {
++                break;
++            }
++        }
++    }
++
++    private Object value() {
++        if (i >= s.length()) throw err("unexpected end");
++        switch (s.charAt(i)) {
++            case '{':
++                return object();
++            case '[':
++                return array();
++            case '"':
++                return string();
++            case 't':
++                return literal("true", Boolean.TRUE);
++            case 'f':
++                return literal("false", Boolean.FALSE);
++            case 'n':
++                return literal("null", null);
++            default:
++                return number();
++        }
++    }
++
++    private Object literal(String word, Object result) {
++        if (!s.startsWith(word, i)) throw err("unexpected token");
++        i += word.length();
++        return result;
++    }
++
++    private Object number() {
++        int start = i;
++        while (i < s.length() && "+-.eE0123456789".indexOf(s.charAt(i)) >= 0) i++;
++        if (start == i) throw err("unexpected character '" + s.charAt(i) + "'");
++        String text = s.substring(start, i);
++        try {
++            if (text.indexOf('.') < 0 && text.indexOf('e') < 0 && text.indexOf('E') < 0) return Long.valueOf(text);
++            return Double.valueOf(text);
++        } catch (NumberFormatException e) {
++            throw err("bad number " + text);
++        }
++    }
++
++    private String string() {
++        i++; // opening quote
++        StringBuilder out = new StringBuilder();
++        while (true) {
++            if (i >= s.length()) throw err("unterminated string");
++            char c = s.charAt(i++);
++            if (c == '"') return out.toString();
++            if (c != '\\') {
++                out.append(c);
++                continue;
++            }
++            if (i >= s.length()) throw err("unterminated escape");
++            char e = s.charAt(i++);
++            switch (e) {
++                case 'n': out.append('\n'); break;
++                case 't': out.append('\t'); break;
++                case 'r': out.append('\r'); break;
++                case 'b': out.append('\b'); break;
++                case 'f': out.append('\f'); break;
++                case 'u':
++                    if (i + 4 > s.length()) throw err("bad unicode escape");
++                    out.append((char) Integer.parseInt(s.substring(i, i + 4), 16));
++                    i += 4;
++                    break;
++                default: out.append(e); // quote, backslash, slash
++            }
++        }
++    }
++
++    private List<Object> array() {
++        i++; // [
++        List<Object> list = new ArrayList<>();
++        ws();
++        if (i < s.length() && s.charAt(i) == ']') {
++            i++;
++            return list;
++        }
++        while (true) {
++            ws();
++            list.add(value());
++            ws();
++            if (i >= s.length()) throw err("unterminated array");
++            char c = s.charAt(i++);
++            if (c == ']') return list;
++            if (c != ',') throw err("expected ',' or ']'");
++        }
++    }
++
++    private Map<String, Object> object() {
++        i++; // {
++        Map<String, Object> map = new LinkedHashMap<>();
++        ws();
++        if (i < s.length() && s.charAt(i) == '}') {
++            i++;
++            return map;
++        }
++        while (true) {
++            ws();
++            if (i >= s.length() || s.charAt(i) != '"') throw err("expected a key");
++            String key = string();
++            ws();
++            if (i >= s.length() || s.charAt(i++) != ':') throw err("expected ':'");
++            ws();
++            map.put(key, value());
++            ws();
++            if (i >= s.length()) throw err("unterminated object");
++            char c = s.charAt(i++);
++            if (c == '}') return map;
++            if (c != ',') throw err("expected ',' or '}'");
++        }
++    }
++}
+diff --git a/crates/horizon-client/src/java_proof/ModLoader.java b/crates/horizon-client/src/java_proof/ModLoader.java
+new file mode 100644
+index 0000000..34e57c5
+--- /dev/null
++++ b/crates/horizon-client/src/java_proof/ModLoader.java
+@@ -0,0 +1,360 @@
++package horizon.loader;
++
++import java.io.IOException;
++import java.io.InputStream;
++import java.io.OutputStream;
++import java.lang.reflect.InvocationTargetException;
++import java.lang.reflect.Method;
++import java.lang.reflect.Modifier;
++import java.net.URL;
++import java.net.URLClassLoader;
++import java.nio.charset.StandardCharsets;
++import java.nio.file.Files;
++import java.nio.file.Path;
++import java.nio.file.Paths;
++import java.util.ArrayList;
++import java.util.Collections;
++import java.util.HashSet;
++import java.util.LinkedHashMap;
++import java.util.List;
++import java.util.Map;
++import java.util.Set;
++import java.util.stream.Stream;
++import java.util.zip.ZipEntry;
++import java.util.zip.ZipFile;
++import java.util.zip.ZipOutputStream;
++
++/**
++ * Horizon's own reader of Fabric mods. It finds {@code fabric.mod.json} in every jar of the mod
++ * folders (and in the jars nested inside them), checks dependencies, orders the mods, and calls
++ * their {@code preLaunch} and {@code main} entrypoints through one shared class loader.
++ *
++ * <p>What it does not do yet: apply Mixins, run client/server entrypoints, or provide the
++ * {@code FabricLoader} API and Minecraft's classes. A mod that touches those fails alone, with the
++ * reason in the report. Every line of the report starts with {@code ok}, {@code FAIL}, {@code skip}
++ * or {@code note}.
++ *
++ * <p>Folders come from the system property {@code horizon.mods.dirs} (':'-separated) and the
++ * scratch folder from {@code horizon.tmp.dir}.
++ */
++public final class ModLoader {
++    private ModLoader() {}
++
++    /** The facts of the virtual mods every Fabric mod may depend on. */
++    private static final String MINECRAFT = "26.3";
++    private static final String LOADER = "0.19.5";
++
++    private static final class Mod {
++        String id;
++        String version;
++        String name;
++        Path jar;
++        Map<String, Object> json;
++        final Set<String> provides = new HashSet<>();
++        final List<String> depends = new ArrayList<>();
++        final List<String> soft = new ArrayList<>();
++        boolean virtual;
++        String error;
++        int state; // sort: 0 new, 1 visiting, 2 done
++    }
++
++    /** Packs the test mod from the freshly compiled classes into {@code horizon.proof.testmods}. */
++    public static String prepareTestMod() {
++        try {
++            Path classes = Paths.get(System.getProperty("horizon.proof.classes"));
++            Path outDir = Paths.get(System.getProperty("horizon.proof.testmods"));
++            Path cls = classes.resolve("horizon/testmod/TestMod.class");
++            Files.createDirectories(outDir);
++            Path jar = outDir.resolve("horizon-test-mod.jar");
++            String meta = "{\"schemaVersion\":1,\"id\":\"horizon-test-mod\",\"version\":\"1.0.0\","
++                + "\"name\":\"Horizon test mod\",\"environment\":\"*\","
++                + "\"entrypoints\":{\"main\":[\"horizon.testmod.TestMod\"]},"
++                + "\"depends\":{\"fabricloader\":\">=0.19.0\",\"minecraft\":\"26.3\"}}";
++            try (OutputStream out = Files.newOutputStream(jar); ZipOutputStream zip = new ZipOutputStream(out)) {
++                zip.putNextEntry(new ZipEntry("fabric.mod.json"));
++                zip.write(meta.getBytes(StandardCharsets.UTF_8));
++                zip.closeEntry();
++                zip.putNextEntry(new ZipEntry("horizon/testmod/TestMod.class"));
++                zip.write(Files.readAllBytes(cls));
++                zip.closeEntry();
++            }
++            // Only the jar may hold the class, so the mod class loader is what loads it.
++            Files.delete(cls);
++            return "ok test mod packed: " + jar;
++        } catch (Throwable t) {
++            return "FAIL test mod not packed: " + t;
++        }
++    }
++
++    public static String run() {
++        List<String> log = new ArrayList<>();
++        try {
++            doRun(log);
++        } catch (Throwable t) {
++            log.add("FAIL mod loader: " + t);
++        }
++        return String.join("\n", log);
++    }
++
++    private static void doRun(List<String> log) throws IOException {
++        String dirsProperty = System.getProperty("horizon.mods.dirs", "");
++        Path tmp = Paths.get(System.getProperty("horizon.tmp.dir", System.getProperty("java.io.tmpdir")), "nested-mods");
++        Files.createDirectories(tmp);
++
++        // 1. Find the mods.
++        List<Mod> found = new ArrayList<>();
++        for (String dir : dirsProperty.split(":")) {
++            if (dir.isEmpty() || !Files.isDirectory(Paths.get(dir))) continue;
++            List<Path> jars = new ArrayList<>();
++            try (Stream<Path> files = Files.list(Paths.get(dir))) {
++                files.filter(p -> p.getFileName().toString().endsWith(".jar")).forEach(jars::add);
++            }
++            Collections.sort(jars);
++            for (Path jar : jars) {
++                readJar(jar, tmp, 0, found, log);
++            }
++        }
++
++        // 2. The virtual mods Fabric itself provides.
++        Map<String, Mod> byId = new LinkedHashMap<>();
++        addVirtual(byId, "minecraft", MINECRAFT);
++        addVirtual(byId, "fabricloader", LOADER);
++        addVirtual(byId, "java", System.getProperty("java.specification.version", "25"));
++        for (Mod mod : found) {
++            if (byId.containsKey(mod.id)) {
++                log.add("skip " + mod.id + " (" + mod.jar.getFileName() + "): another mod with this id is already loaded");
++                continue;
++            }
++            byId.put(mod.id, mod);
++        }
++        Map<String, Mod> byAnyId = new LinkedHashMap<>(byId);
++        for (Mod mod : byId.values()) {
++            for (String alias : mod.provides) byAnyId.putIfAbsent(alias, mod);
++        }
++
++        // 3. Drop mods with a missing dependency, until nothing changes.
++        boolean changed = true;
++        while (changed) {
++            changed = false;
++            for (Mod mod : byId.values()) {
++                if (mod.error != null) continue;
++                for (String dep : mod.depends) {
++                    Mod target = byAnyId.get(dep);
++                    if (target == null || target.error != null) {
++                        mod.error = "needs " + dep + (target == null ? ", which is not installed" : ", which cannot load");
++                        changed = true;
++                        break;
++                    }
++                }
++            }
++        }
++
++        // 4. Order: a mod comes after what it depends on.
++        List<Mod> order = new ArrayList<>();
++        for (Mod mod : byId.values()) {
++            sort(mod, byAnyId, order, log);
++        }
++
++        // 5. One class loader for all mod jars, like Knot.
++        List<URL> urls = new ArrayList<>();
++        for (Mod mod : order) {
++            if (!mod.virtual && mod.error == null) urls.add(mod.jar.toUri().toURL());
++        }
++        URLClassLoader loader = new URLClassLoader(urls.toArray(new URL[0]), ModLoader.class.getClassLoader());
++        Thread.currentThread().setContextClassLoader(loader);
++
++        List<String> names = new ArrayList<>();
++        int mixinMods = 0;
++        for (Mod mod : order) {
++            if (mod.virtual) continue;
++            if (mod.error != null) {
++                log.add("skip " + mod.id + ": " + mod.error);
++                continue;
++            }
++            names.add(mod.id + "@" + mod.version);
++            if (mod.json.get("mixins") != null) mixinMods++;
++        }
++        log.add("ok found " + names.size() + " loadable mod(s): " + String.join(", ", names));
++
++        // 6. Entrypoints: preLaunch for all, then main for all.
++        for (String kind : new String[] {"preLaunch", "main"}) {
++            String method = kind.equals("main") ? "onInitialize" : "onPreLaunch";
++            for (Mod mod : order) {
++                if (mod.virtual || mod.error != null) continue;
++                for (Object entry : entrypoints(mod, kind)) {
++                    runEntrypoint(mod, kind, method, entry, loader, log);
++                }
++            }
++        }
++        int clientEntrypoints = 0;
++        int serverEntrypoints = 0;
++        for (Mod mod : order) {
++            if (mod.virtual || mod.error != null) continue;
++            clientEntrypoints += entrypoints(mod, "client").size();
++            serverEntrypoints += entrypoints(mod, "server").size();
++        }
++        if (clientEntrypoints + serverEntrypoints > 0) {
++            log.add("note " + clientEntrypoints + " client and " + serverEntrypoints
++                + " server entrypoint(s) not run: they need Minecraft's classes");
++        }
++        if (mixinMods > 0) {
++            log.add("note " + mixinMods + " mod(s) declare Mixins; Mixins are not applied yet");
++        }
++    }
++
++    private static void addVirtual(Map<String, Mod> byId, String id, String version) {
++        Mod mod = new Mod();
++        mod.id = id;
++        mod.version = version;
++        mod.virtual = true;
++        byId.put(id, mod);
++    }
++
++    @SuppressWarnings("unchecked")
++    private static Map<String, Object> asMap(Object o) {
++        return o instanceof Map ? (Map<String, Object>) o : null;
++    }
++
++    @SuppressWarnings("unchecked")
++    private static List<Object> asList(Object o) {
++        return o instanceof List ? (List<Object>) o : null;
++    }
++
++    private static void readJar(Path jar, Path tmp, int depth, List<Mod> found, List<String> log) {
++        String jarName = jar.getFileName().toString();
++        try (ZipFile zip = new ZipFile(jar.toFile())) {
++            ZipEntry metaEntry = zip.getEntry("fabric.mod.json");
++            if (metaEntry == null) {
++                if (depth == 0) log.add("skip " + jarName + ": no fabric.mod.json (not a Fabric mod)");
++                return;
++            }
++            String text;
++            try (InputStream in = zip.getInputStream(metaEntry)) {
++                text = new String(in.readAllBytes(), StandardCharsets.UTF_8);
++            }
++            Map<String, Object> json = asMap(Json.parse(text));
++            if (json == null || !(json.get("id") instanceof String) || json.get("id").toString().isEmpty()) {
++                log.add("FAIL " + jarName + ": fabric.mod.json has no id");
++                return;
++            }
++            Mod mod = new Mod();
++            mod.id = (String) json.get("id");
++            mod.version = json.get("version") instanceof String ? (String) json.get("version") : "0";
++            mod.name = json.get("name") instanceof String ? (String) json.get("name") : mod.id;
++            mod.jar = jar;
++            mod.json = json;
++            Object env = json.get("environment");
++            if ("server".equals(env)) {
++                log.add("skip " + mod.id + ": server-only mod");
++                return;
++            }
++            List<Object> provides = asList(json.get("provides"));
++            if (provides != null) {
++                for (Object p : provides) {
++                    if (p instanceof String) {
++                        mod.provides.add((String) p);
++                    } else if (asMap(p) != null && asMap(p).get("id") instanceof String) {
++                        mod.provides.add((String) asMap(p).get("id"));
++                    }
++                }
++            }
++            if (asMap(json.get("depends")) != null) mod.depends.addAll(asMap(json.get("depends")).keySet());
++            if (asMap(json.get("recommends")) != null) mod.soft.addAll(asMap(json.get("recommends")).keySet());
++            found.add(mod);
++
++            // Jars inside the jar (Fabric API ships its modules this way).
++            List<Object> nested = asList(json.get("jars"));
++            if (nested != null && depth < 3) {
++                int n = 0;
++                for (Object item : nested) {
++                    Map<String, Object> m = asMap(item);
++                    if (m == null || !(m.get("file") instanceof String)) continue;
++                    ZipEntry inner = zip.getEntry((String) m.get("file"));
++                    if (inner == null) {
++                        log.add("FAIL " + mod.id + ": nested jar " + m.get("file") + " is missing");
++                        continue;
++                    }
++                    String base = ((String) m.get("file")).replace('\\', '/');
++                    base = base.substring(base.lastIndexOf('/') + 1);
++                    Path out = tmp.resolve(mod.id + "-" + (n++) + "-" + base);
++                    try (InputStream in = zip.getInputStream(inner)) {
++                        Files.copy(in, out, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
++                    }
++                    readJar(out, tmp, depth + 1, found, log);
++                }
++            }
++        } catch (Throwable t) {
++            log.add("FAIL " + jarName + ": cannot read it: " + t);
++        }
++    }
++
++    private static void sort(Mod mod, Map<String, Mod> byAnyId, List<Mod> order, List<String> log) {
++        if (mod.state == 2) return;
++        if (mod.state == 1) {
++            mod.error = "dependency cycle";
++            return;
++        }
++        mod.state = 1;
++        List<String> before = new ArrayList<>(mod.depends);
++        before.addAll(mod.soft);
++        for (String dep : before) {
++            Mod target = byAnyId.get(dep);
++            if (target != null && target != mod) sort(target, byAnyId, order, log);
++        }
++        mod.state = 2;
++        order.add(mod);
++    }
++
++    private static List<Object> entrypoints(Mod mod, String kind) {
++        Map<String, Object> all = asMap(mod.json.get("entrypoints"));
++        List<Object> list = all == null ? null : asList(all.get(kind));
++        if (list != null) return list;
++        // A single entry may be written without the array.
++        if (all != null && all.get(kind) != null) return Collections.singletonList(all.get(kind));
++        return Collections.emptyList();
++    }
++
++    private static void runEntrypoint(Mod mod, String kind, String method, Object entry, ClassLoader loader, List<String> log) {
++        String value;
++        if (entry instanceof String) {
++            value = (String) entry;
++        } else if (asMap(entry) != null && asMap(entry).get("value") instanceof String) {
++            Map<String, Object> m = asMap(entry);
++            Object adapter = m.get("adapter");
++            if (adapter != null && !"default".equals(adapter)) {
++                log.add("skip " + kind + " of " + mod.id + ": language adapter " + adapter + " is not supported");
++                return;
++            }
++            value = (String) m.get("value");
++        } else {
++            log.add("FAIL " + kind + " of " + mod.id + ": unreadable entrypoint");
++            return;
++        }
++        String className = value;
++        String member = null;
++        int at = value.indexOf("::");
++        if (at >= 0) {
++            className = value.substring(0, at);
++            member = value.substring(at + 2);
++        }
++        String label = mod.id + ": " + value;
++        try {
++            Class<?> type = Class.forName(className, true, loader);
++            Object target = null;
++            Method run;
++            if (member == null) {
++                target = type.getDeclaredConstructor().newInstance();
++                run = type.getMethod(method);
++            } else {
++                run = type.getMethod(member);
++                if (!Modifier.isStatic(run.getModifiers())) target = type.getDeclaredConstructor().newInstance();
++            }
++            run.invoke(target);
++            log.add("ok " + kind + " " + label);
++        } catch (InvocationTargetException e) {
++            log.add("FAIL " + kind + " " + label + ": " + e.getCause());
++        } catch (Throwable t) {
++            log.add("FAIL " + kind + " " + label + ": " + t);
++        }
++    }
++}
+diff --git a/crates/horizon-client/src/java_proof/ProofMod.java b/crates/horizon-client/src/java_proof/ProofMod.java
+new file mode 100644
+index 0000000..50b7e7c
+--- /dev/null
++++ b/crates/horizon-client/src/java_proof/ProofMod.java
+@@ -0,0 +1,13 @@
++package horizon.proof;
++
++import net.fabricmc.api.ModInitializer;
++
++/** The smallest possible Fabric mod: proves the loader's own mod API runs in the phone's VM. */
++public final class ProofMod implements ModInitializer {
++    public static final String PROPERTY = "horizon.proof.initialized";
++
++    @Override
++    public void onInitialize() {
++        System.setProperty(PROPERTY, "yes");
++    }
++}
+diff --git a/crates/horizon-client/src/java_proof/TestMod.java b/crates/horizon-client/src/java_proof/TestMod.java
+new file mode 100644
+index 0000000..178d795
+--- /dev/null
++++ b/crates/horizon-client/src/java_proof/TestMod.java
+@@ -0,0 +1,12 @@
++package horizon.testmod;
++
++import net.fabricmc.api.ModInitializer;
++
++/** A Fabric mod with no game dependency. The bridge packs it into a jar and loads it like any mod. */
++public final class TestMod implements ModInitializer {
++    @Override
++    public void onInitialize() {
++        System.setProperty("horizon.testmod.initialized", "yes");
++        System.setProperty("horizon.testmod.loader", TestMod.class.getClassLoader().getClass().getName());
 +    }
 +}
 diff --git a/crates/horizon-jvm-host/Cargo.toml b/crates/horizon-jvm-host/Cargo.toml
@@ -185,6 +955,129 @@ index 0000000..bc3c122
 +
 +[lints]
 +workspace = true
+diff --git a/crates/horizon-jvm-host/src/fabric.rs b/crates/horizon-jvm-host/src/fabric.rs
+new file mode 100644
+index 0000000..8071a83
+--- /dev/null
++++ b/crates/horizon-jvm-host/src/fabric.rs
+@@ -0,0 +1,117 @@
++//! Fabric Loader's jars for the Java bridge. Feature `installer`.
++//!
++//! The list and every SHA-256 come from the project's `tools/benchmark-deps/fabric.lock.json`
++//! (Fabric Loader 0.19.5 for Minecraft 26.3). Each jar is downloaded from Fabric's Maven, refused
++//! unless its hash is the pinned one, and kept in `<app_dir>/runtime/fabric`.
++
++use crate::installer::InstallError;
++use sha2::{Digest, Sha256};
++use std::fs;
++use std::io::Read;
++use std::path::{Path, PathBuf};
++
++/// One library: its Maven coordinates (`group:artifact:version`) and the hash its jar must have.
++#[derive(Clone, Copy, Debug)]
++pub struct FabricLib {
++    pub maven: &'static str,
++    pub sha256: &'static str,
++}
++
++pub const FABRIC_LOADER_LIBS: &[FabricLib] = &[
++    FabricLib { maven: "org.ow2.asm:asm:9.10.1", sha256: "ed825d10ab1399c8c0cb669e688cf0c8c82629b4c8399b58352b68e92ca10fcb" },
++    FabricLib { maven: "org.ow2.asm:asm-analysis:9.10.1", sha256: "dede75a21306b65974ecd8f87114ff6970f09fb794157a4ca09ab25c888c2bfc" },
++    FabricLib { maven: "org.ow2.asm:asm-commons:9.10.1", sha256: "6d0abefb7cbf972ea16edb37ec14835372505063a45f976ab7ea889ed9497895" },
++    FabricLib { maven: "org.ow2.asm:asm-tree:9.10.1", sha256: "3dfb0d5b6a106cd40b5b250e39935fbf2f927f4477546a5369a3ac609cf0506b" },
++    FabricLib { maven: "org.ow2.asm:asm-util:9.10.1", sha256: "1bb99d091fba2597dc6d51193e9bbcf0d8447e7ed96bd8f0198b18152f09655c" },
++    FabricLib { maven: "net.fabricmc:sponge-mixin:0.17.4+mixin.0.8.7", sha256: "1f0ae44db7295f8626f33b1dc0ad7f043d8954a8d6847247875fcc5dfcecc934" },
++    FabricLib { maven: "net.fabricmc:fabric-loader:0.19.5", sha256: "93044e4dd46de5d8136701292f05e868da096d2c9fddb4793e4fdbcc63efc695" },
++];
++
++const MAVEN: &str = "https://maven.fabricmc.net";
++/// No Fabric library is near this size; a larger answer is not what was pinned.
++const MAX_JAR_BYTES: u64 = 16 * 1024 * 1024;
++
++impl FabricLib {
++    fn parts(&self) -> (&str, &str, &str) {
++        let mut it = self.maven.split(':');
++        (it.next().unwrap_or(""), it.next().unwrap_or(""), it.next().unwrap_or(""))
++    }
++
++    /// The jar's file name, `artifact-version.jar`.
++    pub fn file_name(&self) -> String {
++        let (_, artifact, version) = self.parts();
++        format!("{artifact}-{version}.jar")
++    }
++
++    pub fn url(&self) -> String {
++        let (group, artifact, version) = self.parts();
++        format!("{MAVEN}/{}/{artifact}/{version}/{}", group.replace('.', "/"), self.file_name())
++    }
++}
++
++fn hex(bytes: &[u8]) -> String {
++    bytes.iter().map(|b| format!("{b:02x}")).collect()
++}
++
++fn sha256_of(path: &Path) -> Option<String> {
++    let bytes = fs::read(path).ok()?;
++    Some(hex(&Sha256::digest(&bytes)))
++}
++
++/// Where the jars live under `app_dir`.
++pub fn fabric_dir(app_dir: &Path) -> PathBuf {
++    app_dir.join("runtime/fabric")
++}
++
++/// Makes sure every jar of `libs` is in `dir` with the right hash (downloading what is missing
++/// or wrong) and returns their paths in order. `progress` gets one line per jar downloaded.
++pub fn ensure_libs(dir: &Path, libs: &[FabricLib], progress: &mut dyn FnMut(&str)) -> Result<Vec<PathBuf>, InstallError> {
++    fs::create_dir_all(dir)?;
++    let mut paths = Vec::with_capacity(libs.len());
++    for lib in libs {
++        let path = dir.join(lib.file_name());
++        let have = sha256_of(&path).is_some_and(|h| h.eq_ignore_ascii_case(lib.sha256));
++        if !have {
++            let url = lib.url();
++            progress(&format!("downloading {}", lib.file_name()));
++            let response = ureq::get(&url).call().map_err(|e| InstallError::Download(format!("{url}: {e}")))?;
++            let mut bytes = Vec::new();
++            response
++                .into_reader()
++                .take(MAX_JAR_BYTES + 1)
++                .read_to_end(&mut bytes)
++                .map_err(|e| InstallError::Download(format!("{url}: {e}")))?;
++            if bytes.len() as u64 > MAX_JAR_BYTES {
++                return Err(InstallError::Download(format!("{url}: larger than expected")));
++            }
++            let actual = hex(&Sha256::digest(&bytes));
++            if !actual.eq_ignore_ascii_case(lib.sha256) {
++                return Err(InstallError::HashMismatch { expected: lib.sha256.to_owned(), actual });
++            }
++            let part = dir.join(format!("{}.part", lib.file_name()));
++            fs::write(&part, &bytes)?;
++            fs::rename(&part, &path)?;
++        }
++        paths.push(path);
++    }
++    Ok(paths)
++}
++
++/// Fabric Loader's jars in `<app_dir>/runtime/fabric`, downloading what is missing.
++pub fn ensure_fabric_loader(app_dir: &Path, progress: &mut dyn FnMut(&str)) -> Result<Vec<PathBuf>, InstallError> {
++    ensure_libs(&fabric_dir(app_dir), FABRIC_LOADER_LIBS, progress)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn urls_follow_the_maven_layout() {
++        let loader = FABRIC_LOADER_LIBS.last().unwrap();
++        assert_eq!(loader.url(), "https://maven.fabricmc.net/net/fabricmc/fabric-loader/0.19.5/fabric-loader-0.19.5.jar");
++        let mixin = FABRIC_LOADER_LIBS.iter().find(|l| l.maven.contains("sponge-mixin")).unwrap();
++        assert_eq!(mixin.file_name(), "sponge-mixin-0.17.4+mixin.0.8.7.jar");
++        assert!(FABRIC_LOADER_LIBS.iter().all(|l| l.sha256.len() == 64));
++    }
++}
 diff --git a/crates/horizon-jvm-host/src/installer.rs b/crates/horizon-jvm-host/src/installer.rs
 new file mode 100644
 index 0000000..8328756
@@ -340,10 +1233,10 @@ index 0000000..8328756
 +}
 diff --git a/crates/horizon-jvm-host/src/lib.rs b/crates/horizon-jvm-host/src/lib.rs
 new file mode 100644
-index 0000000..ac3245e
+index 0000000..0d86b48
 --- /dev/null
 +++ b/crates/horizon-jvm-host/src/lib.rs
-@@ -0,0 +1,246 @@
+@@ -0,0 +1,262 @@
 +//! The base of Horizon's optional Java bridge: one Java VM inside the game process.
 +//!
 +//! The runtime (an OpenJDK 25 `JAVA_HOME`) is never linked: `libjvm` is loaded with `dlopen` at
@@ -354,6 +1247,8 @@ index 0000000..ac3245e
 +//! Only one VM can exist per process (a JNI rule), so [`JvmHost::start`] is once-only and
 +//! [`JvmHost::global`] returns it afterwards.
 +
++#[cfg(feature = "installer")]
++pub mod fabric;
 +#[cfg(feature = "installer")]
 +pub mod installer;
 +
@@ -559,6 +1454,20 @@ index 0000000..ac3245e
 +        })
 +    }
 +
++    /// Calls `public static int class.method(String[])` (for example `com.sun.tools.javac.Main.compile`).
++    pub fn call_static_int_strings(&self, class: &str, method: &str, args: &[&str]) -> Result<i32, JvmError> {
++        self.with_env(|env| {
++            let string_class = env.find_class("java/lang/String")?;
++            let empty = env.new_string("")?;
++            let array = env.new_object_array(args.len() as i32, string_class, empty)?;
++            for (i, a) in args.iter().enumerate() {
++                let s = env.new_string(*a)?;
++                env.set_object_array_element(&array, i as i32, s)?;
++            }
++            env.call_static_method(class, method, "([Ljava/lang/String;)I", &[JValue::Object(&array)])?.i()
++        })
++    }
++
 +    /// Calls `public static void class.main(String[])`.
 +    pub fn run_main(&self, class: &str, args: &[&str]) -> Result<(), JvmError> {
 +        self.with_env(|env| {
@@ -702,16 +1611,16 @@ index 0000000..24b43c2
 +}
 diff --git a/docs/java-bridge-android.md b/docs/java-bridge-android.md
 new file mode 100644
-index 0000000..bbcd232
+index 0000000..36c6170
 --- /dev/null
 +++ b/docs/java-bridge-android.md
-@@ -0,0 +1,30 @@
+@@ -0,0 +1,56 @@
 +# Java bridge on Android (experimental)
 +
 +Opt-in build feature `java-mods`. With it, the app can host one in-process Java VM (OpenJDK 25),
 +the base for running Fabric 26.3 mods the way the desktop Java bridge
-+(`iaxivers/horizon-java-bridge`, crate `horizon-jvm`) does. **Today this only starts the VM.**
-+The mod loader, the Fabric API and the link to the game world are not ported yet.
++(`iaxivers/horizon-java-bridge`, crate `horizon-jvm`) does. **Today this starts the VM and runs a first Fabric Loader proof.**
++Mixins, the `FabricLoader` API, the Fabric API and the link to the game world are not ported yet.
 +
 +## What is in
 +
@@ -731,6 +1640,32 @@ index 0000000..bbcd232
 +2. Starts the VM with `files/java-mods/*.jar` on the class path and logs
 +   `Java bridge: VM up, Java 25.0.5`. Any failure only logs `Java bridge: ...`.
 +3. arm64 only: OpenJDK 25 has no 32-bit Android build.
++
++## Fabric proof (step 1)
++
++After the VM is up, the bridge downloads Fabric Loader 0.19.5 and its libraries (ASM 9.10.1,
++Sponge Mixin 0.17.4; pinned by SHA-256 from `tools/benchmark-deps/fabric.lock.json`) into
++`files/runtime/fabric`, puts them on the class path, compiles two small classes
++(`crates/horizon-client/src/java_proof/`) with the runtime's own `javac`, and runs them. The log
++shows one `Java bridge: Fabric proof: ok ...` or `FAIL ...` line per check, and
++`Java bridge: Fabric proof passed` when all pass. The checks: Fabric Loader, Mixin and ASM classes
++load; Knot initializes; ASM reads and rewrites a class; a `ModInitializer.onInitialize` runs.
++The heap is now an eighth of the phone's RAM (384 to 1024 MiB). The compile output is in
++`files/java-proof/javac.log`.
++
++## Fabric mod loader (step 2)
++
++`horizon.loader.ModLoader` (plain Java, no dependency on Fabric Loader's internals) reads Fabric
++mods itself: it opens every jar in `files/java-mods`, reads `fabric.mod.json` (comments allowed),
++unpacks nested jars (`jars`), honors `provides`, drops mods whose `depends` are missing, orders
++mods by dependency, loads them all through one class loader and calls `preLaunch` and `main`
++entrypoints (`Class` or `Class::member`). A mod that fails (for example because it needs
++Minecraft's classes) fails alone. Log lines: `Java bridge: Fabric mods: ok|FAIL|skip|note ...`.
++Each start also packs a small test mod (`horizon-test-mod`, in `files/java-proof/testmods`) and
++loads it the same way; `test mod ran through the mod loader` confirms the whole path.
++
++Not covered yet: Mixins, `client`/`server` entrypoints, the `FabricLoader` API, Fabric API and
++Minecraft's classes. Most real mods need those, so expect them to log `FAIL` for now.
 +
 +## Not verified
 +
