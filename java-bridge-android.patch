@@ -63,7 +63,7 @@ index e6b738c..ff679ce 100644
  
  [lints]
 diff --git a/crates/horizon-client/src/android_main.rs b/crates/horizon-client/src/android_main.rs
-index 0aacf3f..2943ebf 100644
+index 0aacf3f..1454d8c 100644
 --- a/crates/horizon-client/src/android_main.rs
 +++ b/crates/horizon-client/src/android_main.rs
 @@ -216,6 +216,23 @@ fn android_main(app: AndroidApp) {
@@ -90,7 +90,7 @@ index 0aacf3f..2943ebf 100644
      if let Err(error) = diagnostics::initialize(&home, serde_json::json!({})) {
          log::error!("Cannot initialize local diagnostics: {error}");
      }
-@@ -289,3 +306,165 @@ fn android_main(app: AndroidApp) {
+@@ -289,3 +306,175 @@ fn android_main(app: AndroidApp) {
      drop(launcher);
      drop(_exit_guard);
  }
@@ -179,6 +179,10 @@ index 0aacf3f..2943ebf 100644
 +        std::fs::create_dir_all(&lib_dir).map_err(|e| e.to_string())?;
 +        std::fs::write(&bridge_jar, &assets.bridge_jar).map_err(|e| e.to_string())?;
 +        classpath.push(bridge_jar);
++        let java_artifacts = horizon_client::official_install::ensure_java_artifacts(home)
++            .map_err(|error| format!("Minecraft Java classes are not available: {error}"))?;
++        classpath.extend(java_artifacts.libraries.iter().cloned());
++        classpath.push(java_artifacts.intermediary_mappings.clone());
 +        classpath.extend(
 +            fabric::ensure(&lib_dir, &fabric::loader_libs(), &mut progress)
 +                .map_err(|e| format!("Fabric Loader jars not available: {e}"))?,
@@ -203,6 +207,7 @@ index 0aacf3f..2943ebf 100644
 +        let game_dir = home.join("java-game");
 +        let _ = std::fs::create_dir_all(&tmp_dir);
 +        let _ = std::fs::create_dir_all(&game_dir);
++        let client_jar = java_artifacts.client_jar.to_string_lossy().into_owned();
 +
 +        let heap_mb = horizon_jvm_host::android_heap_limit_mb(total_ram_mb());
 +        let mut config = JvmConfig::new(runtime);
@@ -223,7 +228,12 @@ index 0aacf3f..2943ebf 100644
 +            .call_static_strings(
 +                "dev/horizon/bridge/MiniBoot",
 +                "start",
-+                &[&mods_dir.to_string_lossy(), &game_dir.to_string_lossy(), "26.3"],
++                &[
++                    &mods_dir.to_string_lossy(),
++                    &game_dir.to_string_lossy(),
++                    "26.3",
++                    &client_jar,
++                ],
 +            )
 +            .map_err(|e| e.to_string())?;
 +        if lines.first().is_some_and(|l| l.starts_with("ERROR")) {
@@ -256,6 +266,287 @@ index 0aacf3f..2943ebf 100644
 +        Err("no Java 25 runtime is published for this CPU (arm64 only)".into())
 +    }
 +}
+diff --git a/crates/horizon-client/src/official_install.rs b/crates/horizon-client/src/official_install.rs
+index 69ff64c..5bbe452 100644
+--- a/crates/horizon-client/src/official_install.rs
++++ b/crates/horizon-client/src/official_install.rs
+@@ -18,6 +18,8 @@ mod cache_input;
+ 
+ const CATALOG: &str = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json";
+ const LOCK: &str = include_str!("../../../research-lock.json");
++const MAX_JAVA_LIBRARY_COUNT: usize = 512;
++const MAX_JAVA_LIBRARY_BYTES: u64 = 512 * 1024 * 1024;
+ static INSTALLATION: Mutex<()> = Mutex::new(());
+ static DOWNLOAD_CACHE_DIR: OnceLock<PathBuf> = OnceLock::new();
+ 
+@@ -117,12 +119,15 @@ fn official_url(text: &str) -> Result<()> {
+                 "piston-meta.mojang.com"
+                     | "piston-data.mojang.com"
+                     | "resources.download.minecraft.net"
++                    | "libraries.minecraft.net"
++                    | "repo.maven.apache.org"
++                    | "maven.fabricmc.net"
+                     | "launcher.mojang.com"
+                     | "launchermeta.mojang.com"
+             )
+         )
+     {
+-        return Err("Download URL is not an official Mojang HTTPS endpoint".into());
++        return Err("Download URL is not an allowed official HTTPS endpoint".into());
+     }
+     Ok(())
+ }
+@@ -340,6 +345,161 @@ fn validate_manifest(bytes: &[u8], checksum: &str, version: &str, pins: &Value)
+     Ok(manifest)
+ }
+ 
++/// Verified Minecraft files needed by Fabric's classloader. The client jar and game libraries
++/// are downloaded on demand into the app's private files directory, not bundled in the APK.
++pub struct JavaArtifacts {
++    pub client_jar: PathBuf,
++    pub libraries: Vec<PathBuf>,
++    pub intermediary_mappings: PathBuf,
++}
++
++fn java_library_downloads(manifest: &Value, root: &Path) -> Result<Vec<Download>> {
++    let libraries = manifest["libraries"]
++        .as_array()
++        .ok_or("Minecraft version metadata has no libraries")?;
++    let mut files = Vec::new();
++    let mut paths = HashSet::new();
++    let mut total_bytes = 0u64;
++    for library in libraries {
++        let Some(artifact) = library.get("downloads").and_then(|d| d.get("artifact")) else {
++            continue;
++        };
++        let name = library["name"]
++            .as_str()
++            .ok_or("Minecraft library has no name")?;
++        // Native/classifier artifacts are platform-specific binaries, not JVM classpath jars.
++        if name.split(':').count() != 3 {
++            continue;
++        }
++        let relative = relative(
++            artifact["path"]
++                .as_str()
++                .ok_or("Minecraft library has no artifact path")?,
++        )?;
++        let destination = root.join("libraries").join(relative);
++        if !paths.insert(destination.clone()) {
++            return Err(format!(
++                "Duplicate Minecraft library path: {}",
++                destination.display()
++            )
++            .into());
++        }
++        let file = Download::from(artifact, destination)?;
++        total_bytes = total_bytes
++            .checked_add(file.size)
++            .ok_or("Minecraft libraries exceed the Java classpath size limit")?;
++        if files.len() >= MAX_JAVA_LIBRARY_COUNT || total_bytes > MAX_JAVA_LIBRARY_BYTES {
++            return Err("Minecraft libraries exceed the Java classpath download limits".into());
++        }
++        files.push(file);
++    }
++    Ok(files)
++}
++
++fn intermediary_mapping_download(version: &str, path: PathBuf) -> Result<Download> {
++    let url = format!(
++        "https://maven.fabricmc.net/net/fabricmc/intermediary/{version}/intermediary-{version}-v2.jar"
++    );
++    official_url(&url)?;
++    let checksum_url = format!("{url}.sha1");
++    let checksum = String::from_utf8(metadata_bytes(&checksum_url)?)?;
++    let sha1 = checksum
++        .split_whitespace()
++        .next()
++        .ok_or("Fabric intermediary mappings have no checksum")?
++        .to_ascii_lowercase();
++    if sha1.len() != 40 || !sha1.bytes().all(|c| c.is_ascii_hexdigit()) {
++        return Err("Invalid Fabric intermediary mapping checksum".into());
++    }
++
++    let size = agent()
++        .head(&url)
++        .call()?
++        .header("Content-Length")
++        .ok_or("Fabric intermediary mappings have no content length")?
++        .parse::<u64>()?;
++    if size == 0 || size > 128 * 1024 * 1024 {
++        return Err("Fabric intermediary mappings exceed the download size limit".into());
++    }
++    Ok(Download {
++        url,
++        sha1,
++        size,
++        path,
++    })
++}
++
++/// Downloads and verifies the pinned Minecraft client jar and its Java libraries for Fabric.
++/// Existing files are reused only when both their size and SHA-1 match Mojang's signed metadata.
++pub fn ensure_java_artifacts(home: &Path) -> Result<JavaArtifacts> {
++    let _guard = INSTALLATION.lock().unwrap_or_else(|e| e.into_inner());
++    let version = horizon_core::VANILLA_VERSION;
++    let pins: Value = serde_json::from_str(LOCK)?;
++    let pins = &pins["minecraft"];
++    let catalog = json(CATALOG)?;
++    let entry = catalog["versions"]
++        .as_array()
++        .and_then(|versions| versions.iter().find(|item| item["id"] == version))
++        .ok_or("Pinned Minecraft version is not listed by Mojang")?;
++    let checksum = entry["sha1"]
++        .as_str()
++        .ok_or("Missing version metadata hash")?;
++    let manifest_url = entry["url"]
++        .as_str()
++        .ok_or("Missing version metadata URL")?;
++    official_url(manifest_url)?;
++    let manifest = validate_manifest(&metadata_bytes(manifest_url)?, checksum, version, pins)?;
++
++    let root = home.join("java-game").join(version);
++    let client = Download::from(&manifest["downloads"]["client"], root.join("client.jar"))?;
++    let libraries = java_library_downloads(&manifest, &root)?;
++    let intermediary = intermediary_mapping_download(version, root.join("intermediary.jar"))?;
++    let library_count = libraries.len();
++    let mapping_index = library_count + 1;
++    let mut files = Vec::with_capacity(library_count + 2);
++    files.push(client);
++    files.extend(libraries);
++    files.push(intermediary);
++    log::info!(
++        "Minecraft {version}: verifying client.jar, {} Java libraries and intermediary mappings for Fabric",
++        library_count
++    );
++
++    let next = AtomicUsize::new(0);
++    let error = Mutex::new(None);
++    std::thread::scope(|scope| {
++        for _ in 0..4 {
++            scope.spawn(|| {
++                loop {
++                    if error.lock().unwrap().is_some() {
++                        break;
++                    }
++                    let index = next.fetch_add(1, Ordering::Relaxed);
++                    let Some(file) = files.get(index) else {
++                        break;
++                    };
++                    if let Err(failure) = file.get() {
++                        *error.lock().unwrap() = Some(failure.to_string());
++                        break;
++                    }
++                }
++            });
++        }
++    });
++    if let Some(error) = error.into_inner().unwrap() {
++        return Err(error.into());
++    }
++
++    Ok(JavaArtifacts {
++        client_jar: files[0].path.clone(),
++        libraries: files[1..mapping_index]
++            .iter()
++            .map(|file| file.path.clone())
++            .collect(),
++        intermediary_mappings: files[mapping_index].path.clone(),
++    })
++}
++
+ pub fn install_with_progress(home: &Path, progress: impl Fn(InstallProgress) + Sync) -> Result<()> {
+     let _guard = INSTALLATION.lock().unwrap_or_else(|e| e.into_inner());
+     let report = |stage, done, total| progress(InstallProgress { stage, done, total });
+@@ -538,6 +698,88 @@ pub fn install_with_progress(home: &Path, progress: impl Fn(InstallProgress) + S
+ mod tests {
+     use super::*;
+ 
++    fn library(name: &str, path: &str, url: &str, size: u64) -> Value {
++        serde_json::json!({
++            "name": name,
++            "downloads": {
++                "artifact": {
++                    "path": path,
++                    "url": url,
++                    "sha1": "a".repeat(40),
++                    "size": size
++                }
++            }
++        })
++    }
++
++    #[test]
++    fn java_classpath_keeps_verified_jars_and_skips_native_classifiers() {
++        let root = Path::new("/private/java-game/26.3");
++        assert!(
++            official_url(
++                "https://maven.fabricmc.net/net/fabricmc/intermediary/26.3/intermediary-26.3-v2.jar"
++            )
++            .is_ok()
++        );
++        let manifest = serde_json::json!({
++            "libraries": [
++                library(
++                    "com.google.guava:guava:33.4.8",
++                    "com/google/guava/guava/33.4.8/guava-33.4.8.jar",
++                    "https://libraries.minecraft.net/com/google/guava/guava/33.4.8/guava-33.4.8.jar",
++                    1024
++                ),
++                library(
++                    "org.lwjgl:lwjgl:3.3.3:natives-linux",
++                    "org/lwjgl/lwjgl/3.3.3/lwjgl-3.3.3-natives-linux.jar",
++                    "https://libraries.minecraft.net/org/lwjgl/lwjgl/3.3.3/lwjgl-3.3.3-natives-linux.jar",
++                    2048
++                )
++            ]
++        });
++
++        let files = java_library_downloads(&manifest, root).unwrap();
++        assert_eq!(files.len(), 1);
++        assert_eq!(
++            files[0].path,
++            root.join("libraries/com/google/guava/guava/33.4.8/guava-33.4.8.jar")
++        );
++    }
++
++    #[test]
++    fn java_classpath_rejects_unsafe_paths_unknown_hosts_and_excessive_downloads() {
++        let root = Path::new("/private/java-game/26.3");
++        let unsafe_path = serde_json::json!({
++            "libraries": [library(
++                "org.example:library:1",
++                "../library.jar",
++                "https://libraries.minecraft.net/library.jar",
++                1
++            )]
++        });
++        assert!(java_library_downloads(&unsafe_path, root).is_err());
++
++        let unknown_host = serde_json::json!({
++            "libraries": [library(
++                "org.example:library:1",
++                "library.jar",
++                "https://example.invalid/library.jar",
++                1
++            )]
++        });
++        assert!(java_library_downloads(&unknown_host, root).is_err());
++
++        let oversized = serde_json::json!({
++            "libraries": [library(
++                "org.example:library:1",
++                "library.jar",
++                "https://libraries.minecraft.net/library.jar",
++                MAX_JAVA_LIBRARY_BYTES + 1
++            )]
++        });
++        assert!(java_library_downloads(&oversized, root).is_err());
++    }
++
+     struct CacheHome(PathBuf);
+     impl CacheHome {
+         fn path(&self) -> &Path {
 diff --git a/crates/horizon-jvm-host/Cargo.toml b/crates/horizon-jvm-host/Cargo.toml
 new file mode 100644
 index 0000000..fcded13
@@ -324,23 +615,19 @@ index 0000000..8e34913
 +dev.horizon.bridge.MiniGameProvider
 diff --git a/crates/horizon-jvm-host/java/bridge/dev/horizon/bridge/MiniBoot.java b/crates/horizon-jvm-host/java/bridge/dev/horizon/bridge/MiniBoot.java
 new file mode 100644
-index 0000000..24f8350
+index 0000000..84db182
 --- /dev/null
 +++ b/crates/horizon-jvm-host/java/bridge/dev/horizon/bridge/MiniBoot.java
-@@ -0,0 +1,107 @@
+@@ -0,0 +1,96 @@
 +package dev.horizon.bridge;
 +
 +import java.io.File;
 +import java.io.IOException;
-+import java.io.OutputStream;
 +import java.nio.file.Files;
 +import java.nio.file.Path;
 +import java.nio.file.Paths;
 +import java.util.ArrayList;
 +import java.util.List;
-+import java.util.jar.Attributes;
-+import java.util.jar.JarOutputStream;
-+import java.util.jar.Manifest;
 +
 +import net.fabricmc.api.EnvType;
 +import net.fabricmc.api.ModInitializer;
@@ -350,9 +637,9 @@ index 0000000..24f8350
 +
 +/**
 + * Starts Fabric Loader inside Horizon's JVM on Android and runs the mods' {@code main}
-+ * entrypoints. Called from Rust (horizon-jvm-host) once the VM is up. This is the proof stage:
-+ * no Minecraft classes exist yet, so mods that only need the loader run, and mods that touch the
-+ * game fail with a clear error.
++ * entrypoints. Called from Rust (horizon-jvm-host) once the VM is up. Fabric can now resolve
++ * Minecraft classes from the verified client jar, but Horizon has not yet wired Minecraft APIs
++ * into its native world and renderer.
 + *
 + * <p>Adapted from FabricBoot in github.com/iaxivers/horizon-java-bridge (MIT, Copyright (c) 2026
 + * Ludovic Marie and the Horizon contributors).
@@ -361,31 +648,33 @@ index 0000000..24f8350
 +    private MiniBoot() {}
 +
 +    /**
-+     * @param args {modsDir, gameDir, gameVersion}
++     * @param args {modsDir, gameDir, gameVersion, clientJar}
 +     * @return one line per loaded mod ("id version"), then "proof ..." lines; a single line
 +     *     starting with "ERROR" (the cause chain and first frames, one per line) on failure
 +     */
 +    public static String[] start(String[] args) {
 +        try {
-+            return run(args[0], args[1], args[2]);
++            return run(args[0], args[1], args[2], args[3]);
 +        } catch (Throwable t) {
 +            return new String[] {"ERROR " + describe(t)};
 +        }
 +    }
 +
-+    private static String[] run(String modsDir, String gameDir, String version) throws Exception {
++    private static String[] run(String modsDir, String gameDir, String version, String clientJar) throws Exception {
 +        Path game = Paths.get(gameDir).toAbsolutePath();
 +        Files.createDirectories(game);
 +        Files.createDirectories(Paths.get(modsDir));
-+        Path stub = game.resolve("horizon-game-stub.jar");
-+        writeStubJar(stub);
++        Path client = Paths.get(clientJar).toAbsolutePath().normalize();
++        if (!Files.isRegularFile(client)) {
++            throw new IOException("Verified Minecraft client jar is missing: " + client);
++        }
 +
 +        System.setProperty("fabric.skipMcProvider", "true");
 +        System.setProperty("fabric.modsFolder", modsDir);
 +        System.setProperty("fabric.noGui", "true");
 +        System.setProperty("java.awt.headless", "true");
 +        MiniGameProvider.version = version;
-+        MiniGameProvider.gameJar = stub;
++        MiniGameProvider.gameJar = client;
 +        MiniGameProvider.gameDir = game;
 +        List<Path> parent = new ArrayList<>();
 +        for (String entry : System.getProperty("java.class.path").split(File.pathSeparator)) {
@@ -408,15 +697,6 @@ index 0000000..24f8350
 +        return lines.toArray(new String[0]);
 +    }
 +
-+    /** An empty jar: Fabric Loader wants a game jar to point "minecraft" at. */
-+    private static void writeStubJar(Path path) throws IOException {
-+        Manifest manifest = new Manifest();
-+        manifest.getMainAttributes().put(Attributes.Name.MANIFEST_VERSION, "1.0");
-+        try (OutputStream out = Files.newOutputStream(path); JarOutputStream jar = new JarOutputStream(out, manifest)) {
-+            jar.flush();
-+        }
-+    }
-+
 +    private static String describe(Throwable t) {
 +        StringBuilder text = new StringBuilder();
 +        Throwable current = t;
@@ -437,10 +717,10 @@ index 0000000..24f8350
 +}
 diff --git a/crates/horizon-jvm-host/java/bridge/dev/horizon/bridge/MiniGameProvider.java b/crates/horizon-jvm-host/java/bridge/dev/horizon/bridge/MiniGameProvider.java
 new file mode 100644
-index 0000000..d34c8fa
+index 0000000..076098c
 --- /dev/null
 +++ b/crates/horizon-jvm-host/java/bridge/dev/horizon/bridge/MiniGameProvider.java
-@@ -0,0 +1,140 @@
+@@ -0,0 +1,164 @@
 +package dev.horizon.bridge;
 +
 +import java.nio.file.Path;
@@ -453,15 +733,18 @@ index 0000000..d34c8fa
 +import java.util.Set;
 +
 +import net.fabricmc.loader.impl.game.GameProvider;
++import net.fabricmc.loader.impl.game.GameProviderHelper;
 +import net.fabricmc.loader.impl.game.patch.GameTransformer;
++import net.fabricmc.loader.impl.FabricLoaderImpl;
 +import net.fabricmc.loader.impl.launch.FabricLauncher;
++import net.fabricmc.loader.impl.launch.MappingConfiguration;
 +import net.fabricmc.loader.impl.metadata.BuiltinModMetadata;
 +import net.fabricmc.loader.impl.util.Arguments;
 +
 +/**
-+ * Fabric Loader's view of Horizon on Android while the bridge is a proof: the game is
-+ * "minecraft" at Horizon's version, its jar is an empty stub, nothing is patched, and
-+ * {@link MiniBoot} calls the mods' entrypoints itself.
++ * Fabric Loader's view of Horizon on Android: the game's verified client jar and Java
++ * libraries are exposed to mod classloaders, while Horizon itself remains the running game.
++ * {@link MiniBoot} calls Fabric entrypoints after loader initialization.
 + *
 + * <p>Adapted from HorizonGameProvider in github.com/iaxivers/horizon-java-bridge (MIT,
 + * Copyright (c) 2026 Ludovic Marie and the Horizon contributors), without the game bootstrap.
@@ -536,13 +819,34 @@ index 0000000..d34c8fa
 +    @Override
 +    public boolean locateGame(FabricLauncher launcher, String[] args) {
 +        arguments.parse(args);
-+        return gameJar != null && gameJar.toFile().isFile();
++        if (gameJar == null || !gameJar.toFile().isFile()) {
++            return false;
++        }
++        FabricLoaderImpl.INSTANCE.getObjectShare().put("fabric-loader:inputGameJar", gameJar);
++        FabricLoaderImpl.INSTANCE.getObjectShare().put(
++                "fabric-loader:inputGameJars",
++                Collections.unmodifiableList(new ArrayList<>(Collections.singletonList(gameJar))));
++        return true;
 +    }
 +
 +    @Override
 +    public void initialize(FabricLauncher launcher) {
 +        launcher.setValidParentClassPath(parentClassPath);
-+        // No patches: an empty table, so the transformer answers "unchanged" for every class.
++        MappingConfiguration mappings = launcher.getMappingConfiguration();
++        if (!mappings.getRuntimeNamespace().equals(MappingConfiguration.INTERMEDIARY_NAMESPACE)) {
++            throw new IllegalStateException("Fabric intermediary mappings are unavailable");
++        }
++        Path remapped = GameProviderHelper.deobfuscate(
++                Collections.singletonMap("client", gameJar),
++                MappingConfiguration.OFFICIAL_NAMESPACE,
++                getGameId(),
++                getNormalizedGameVersion(),
++                gameDir,
++                launcher).get("client");
++        if (remapped == null) {
++            throw new IllegalStateException("Fabric did not provide a remapped Minecraft client jar");
++        }
++        gameJar = remapped;
 +        transformer.locateEntrypoints(launcher, new ArrayList<>(Collections.singletonList(gameJar)));
 +    }
 +
@@ -1427,16 +1731,17 @@ index 0000000..d75cbc4
 +}
 diff --git a/docs/java-bridge-android.md b/docs/java-bridge-android.md
 new file mode 100644
-index 0000000..f65cad2
+index 0000000..7133ebf
 --- /dev/null
 +++ b/docs/java-bridge-android.md
-@@ -0,0 +1,36 @@
+@@ -0,0 +1,39 @@
 +# Java bridge on Android (experimental)
 +
 +Opt-in build feature `java-mods`. It runs Fabric mods on a real Java VM (OpenJDK 25) inside the
-+game process. **Stage today: the loader.** Fabric Loader starts and calls the `main` entrypoint
-+of every mod that does not need Minecraft classes. The game-world layer (blocks, items, events,
-+rendering) is not ported yet, so mods that touch Minecraft fail with a clear error in the log.
++game process. Fabric downloads the verified Minecraft client jar and Java libraries, then uses
++the version-matched intermediary mappings to remap the client jar for Fabric's classloader.
++This does **not** launch Minecraft on the JVM or connect Java mod APIs to Horizon's native world,
++registries, or renderer; mods that require those integrations are not expected to work yet.
 +
 +## Importing mods
 +
@@ -1450,10 +1755,11 @@ index 0000000..f65cad2
 +- `crates/horizon-jvm-host`: starts the VM by `dlopen`-ing `libjvm`, preloads the runtime's own
 +  libraries (Android's linker does not look in a library's folder, so `libnio` could not find
 +  `libnet`), calls static Java methods, reports Java exceptions as text. One VM per process.
-+- Feature `installer`: downloads the pinned runtime, Fabric Loader (+ASM, Mixin, Guava and
-+  failureaccess) and Fabric API;
-+  each file is checked against its SHA-256 (`fabric-libs.tsv`, `fabric-api.tsv`) and refused
-+  otherwise. The pins were copied from `iaxivers/horizon-java-bridge`, not re-derived.
++- The bridge downloads the verified Minecraft client jar and Java libraries from the pinned
++  Mojang version manifest into app-private storage. It checks the client and library files against
++  the manifest's SHA-1 hashes and checks the manifest against the engine's pinned client/server
++  hashes. Fabric intermediary mappings are version-matched and checksum-verified; Fabric Loader
++  (+ASM, Mixin) and Fabric API are pinned by SHA-256 in `fabric-libs.tsv` and `fabric-api.tsv`.
 +- `java/`: `MiniBoot` and `MiniGameProvider` (adapted from that project, MIT) and a hello mod.
 +  `tools/android_build.py --java-mods` compiles them into `assets/java/*.jar` and also packs the
 +  NDK's `libc++_shared.so`.
@@ -1461,7 +1767,8 @@ index 0000000..f65cad2
 +
 +## What happens at run time
 +
-+1. `horizon-mods` has a jar: downloads the runtime (about 38 MB) and Fabric (a few MB) once.
++1. `horizon-mods` has a jar: downloads the runtime, verified Minecraft client jar/libraries,
++   intermediary mappings and Fabric dependencies once.
 +2. Starts the VM (heap 1/16 of RAM, capped at 192 to 256 MB, serial GC) and Fabric Loader, with the hello
 +   mod and Fabric API added unless `horizon-mods` has its own `fabric-api` jar.
 +3. Logs `Java bridge: Fabric: <id> <version>` for every mod, then `proof horizon_hello ran=yes`.
