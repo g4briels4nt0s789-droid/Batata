@@ -63,13 +63,14 @@ index e6b738c..ff679ce 100644
  
  [lints]
 diff --git a/crates/horizon-client/src/android_main.rs b/crates/horizon-client/src/android_main.rs
-index 0aacf3f..1454d8c 100644
+index 0aacf3f..8d8ae48 100644
 --- a/crates/horizon-client/src/android_main.rs
 +++ b/crates/horizon-client/src/android_main.rs
-@@ -216,6 +216,23 @@ fn android_main(app: AndroidApp) {
-     };
-     backend::initialize(home.clone());
-     horizon_client::logging::set_private_home(home.clone());
+@@ -219,6 +219,24 @@ fn android_main(app: AndroidApp) {
+     if let Err(error) = diagnostics::initialize(&home, serde_json::json!({})) {
+         log::error!("Cannot initialize local diagnostics: {error}");
+     }
++    // After diagnostics start, so the bridge's own log lines reach the diagnostic log too.
 +    #[cfg(feature = "java-mods")]
 +    {
 +        // The bridge's own Java (built into the APK): small, read here where the asset manager is.
@@ -87,10 +88,10 @@ index 0aacf3f..1454d8c 100644
 +            java_bridge::Assets { bridge_jar: asset("horizon-bridge.jar"), hello_jar: asset("horizon-hello.jar") },
 +        );
 +    }
-     if let Err(error) = diagnostics::initialize(&home, serde_json::json!({})) {
-         log::error!("Cannot initialize local diagnostics: {error}");
+     if let Ok(vm) = unsafe { jni::JavaVM::from_raw(app.vm_as_ptr().cast()) } {
+         secure_store::initialize(vm);
      }
-@@ -289,3 +306,175 @@ fn android_main(app: AndroidApp) {
+@@ -289,3 +307,184 @@ fn android_main(app: AndroidApp) {
      drop(launcher);
      drop(_exit_guard);
  }
@@ -148,7 +149,14 @@ index 0aacf3f..1454d8c 100644
 +    fn run(home: &Path, assets: Assets) -> Result<(), String> {
 +        let mods_dir = home.join("horizon-mods");
 +        if !has_jars(&mods_dir) {
-+            log::info!("Java bridge: no mod jars in horizon-mods; staying off");
++            let names: Vec<String> = std::fs::read_dir(&mods_dir)
++                .map(|d| d.flatten().take(20).map(|e| e.file_name().to_string_lossy().into_owned()).collect())
++                .unwrap_or_default();
++            log::info!(
++                "Java bridge: no mod jars in {} (first {} entries: {names:?}); staying off",
++                mods_dir.display(),
++                names.len()
++            );
 +            return Ok(());
 +        }
 +        if assets.bridge_jar.is_empty() {
@@ -182,7 +190,9 @@ index 0aacf3f..1454d8c 100644
 +        let java_artifacts = horizon_client::official_install::ensure_java_artifacts(home)
 +            .map_err(|error| format!("Minecraft Java classes are not available: {error}"))?;
 +        classpath.extend(java_artifacts.libraries.iter().cloned());
-+        classpath.push(java_artifacts.intermediary_mappings.clone());
++        if let Some(mappings) = &java_artifacts.intermediary_mappings {
++            classpath.push(mappings.clone());
++        }
 +        classpath.extend(
 +            fabric::ensure(&lib_dir, &fabric::loader_libs(), &mut progress)
 +                .map_err(|e| format!("Fabric Loader jars not available: {e}"))?,
@@ -267,7 +277,7 @@ index 0aacf3f..1454d8c 100644
 +    }
 +}
 diff --git a/crates/horizon-client/src/official_install.rs b/crates/horizon-client/src/official_install.rs
-index 69ff64c..5bbe452 100644
+index 69ff64c..f288072 100644
 --- a/crates/horizon-client/src/official_install.rs
 +++ b/crates/horizon-client/src/official_install.rs
 @@ -18,6 +18,8 @@ mod cache_input;
@@ -296,7 +306,7 @@ index 69ff64c..5bbe452 100644
      }
      Ok(())
  }
-@@ -340,6 +345,161 @@ fn validate_manifest(bytes: &[u8], checksum: &str, version: &str, pins: &Value)
+@@ -340,6 +345,173 @@ fn validate_manifest(bytes: &[u8], checksum: &str, version: &str, pins: &Value)
      Ok(manifest)
  }
  
@@ -305,7 +315,9 @@ index 69ff64c..5bbe452 100644
 +pub struct JavaArtifacts {
 +    pub client_jar: PathBuf,
 +    pub libraries: Vec<PathBuf>,
-+    pub intermediary_mappings: PathBuf,
++    /// None when Fabric publishes no intermediary mappings for this version (unobfuscated
++    /// Minecraft): the client jar already uses its final names and needs no remapping.
++    pub intermediary_mappings: Option<PathBuf>,
 +}
 +
 +fn java_library_downloads(manifest: &Value, root: &Path) -> Result<Vec<Download>> {
@@ -408,16 +420,26 @@ index 69ff64c..5bbe452 100644
 +    let root = home.join("java-game").join(version);
 +    let client = Download::from(&manifest["downloads"]["client"], root.join("client.jar"))?;
 +    let libraries = java_library_downloads(&manifest, &root)?;
-+    let intermediary = intermediary_mapping_download(version, root.join("intermediary.jar"))?;
++    let intermediary = match intermediary_mapping_download(version, root.join("intermediary.jar")) {
++        Ok(download) => Some(download),
++        Err(error) if error.to_string().contains("status code 404") => {
++            log::info!(
++                "Minecraft {version}: Fabric publishes no intermediary mappings for this version; using the client jar as is"
++            );
++            None
++        }
++        Err(error) => return Err(error),
++    };
 +    let library_count = libraries.len();
-+    let mapping_index = library_count + 1;
++    let has_mappings = intermediary.is_some();
 +    let mut files = Vec::with_capacity(library_count + 2);
 +    files.push(client);
 +    files.extend(libraries);
-+    files.push(intermediary);
++    files.extend(intermediary);
 +    log::info!(
-+        "Minecraft {version}: verifying client.jar, {} Java libraries and intermediary mappings for Fabric",
-+        library_count
++        "Minecraft {version}: verifying client.jar and {} Java libraries{} for Fabric",
++        library_count,
++        if has_mappings { " and intermediary mappings" } else { "" }
 +    );
 +
 +    let next = AtomicUsize::new(0);
@@ -447,18 +469,18 @@ index 69ff64c..5bbe452 100644
 +
 +    Ok(JavaArtifacts {
 +        client_jar: files[0].path.clone(),
-+        libraries: files[1..mapping_index]
++        libraries: files[1..=library_count]
 +            .iter()
 +            .map(|file| file.path.clone())
 +            .collect(),
-+        intermediary_mappings: files[mapping_index].path.clone(),
++        intermediary_mappings: has_mappings.then(|| files[library_count + 1].path.clone()),
 +    })
 +}
 +
  pub fn install_with_progress(home: &Path, progress: impl Fn(InstallProgress) + Sync) -> Result<()> {
      let _guard = INSTALLATION.lock().unwrap_or_else(|e| e.into_inner());
      let report = |stage, done, total| progress(InstallProgress { stage, done, total });
-@@ -538,6 +698,88 @@ pub fn install_with_progress(home: &Path, progress: impl Fn(InstallProgress) + S
+@@ -538,6 +710,88 @@ pub fn install_with_progress(home: &Path, progress: impl Fn(InstallProgress) + S
  mod tests {
      use super::*;
  
@@ -780,10 +802,10 @@ index 0000000..a6c7645
 +}
 diff --git a/crates/horizon-jvm-host/java/bridge/dev/horizon/bridge/MiniGameProvider.java b/crates/horizon-jvm-host/java/bridge/dev/horizon/bridge/MiniGameProvider.java
 new file mode 100644
-index 0000000..076098c
+index 0000000..6c19cf0
 --- /dev/null
 +++ b/crates/horizon-jvm-host/java/bridge/dev/horizon/bridge/MiniGameProvider.java
-@@ -0,0 +1,164 @@
+@@ -0,0 +1,169 @@
 +package dev.horizon.bridge;
 +
 +import java.nio.file.Path;
@@ -895,21 +917,26 @@ index 0000000..076098c
 +    @Override
 +    public void initialize(FabricLauncher launcher) {
 +        launcher.setValidParentClassPath(parentClassPath);
-+        MappingConfiguration mappings = launcher.getMappingConfiguration();
-+        if (!mappings.getRuntimeNamespace().equals(MappingConfiguration.INTERMEDIARY_NAMESPACE)) {
-+            throw new IllegalStateException("Fabric intermediary mappings are unavailable");
++        // Unobfuscated Minecraft (no intermediary mappings on the classpath) keeps its final names:
++        // the client jar is used as is, with nothing to remap.
++        boolean hasMappings = MiniGameProvider.class.getClassLoader().getResource("mappings/mappings.tiny") != null;
++        if (hasMappings) {
++            MappingConfiguration mappings = launcher.getMappingConfiguration();
++            if (!mappings.getRuntimeNamespace().equals(MappingConfiguration.INTERMEDIARY_NAMESPACE)) {
++                throw new IllegalStateException("Fabric intermediary mappings are unavailable");
++            }
++            Path remapped = GameProviderHelper.deobfuscate(
++                    Collections.singletonMap("client", gameJar),
++                    MappingConfiguration.OFFICIAL_NAMESPACE,
++                    getGameId(),
++                    getNormalizedGameVersion(),
++                    gameDir,
++                    launcher).get("client");
++            if (remapped == null) {
++                throw new IllegalStateException("Fabric did not provide a remapped Minecraft client jar");
++            }
++            gameJar = remapped;
 +        }
-+        Path remapped = GameProviderHelper.deobfuscate(
-+                Collections.singletonMap("client", gameJar),
-+                MappingConfiguration.OFFICIAL_NAMESPACE,
-+                getGameId(),
-+                getNormalizedGameVersion(),
-+                gameDir,
-+                launcher).get("client");
-+        if (remapped == null) {
-+            throw new IllegalStateException("Fabric did not provide a remapped Minecraft client jar");
-+        }
-+        gameJar = remapped;
 +        transformer.locateEntrypoints(launcher, new ArrayList<>(Collections.singletonList(gameJar)));
 +    }
 +
@@ -1794,10 +1821,10 @@ index 0000000..d75cbc4
 +}
 diff --git a/docs/java-bridge-android.md b/docs/java-bridge-android.md
 new file mode 100644
-index 0000000..595d58a
+index 0000000..90a0cad
 --- /dev/null
 +++ b/docs/java-bridge-android.md
-@@ -0,0 +1,47 @@
+@@ -0,0 +1,53 @@
 +# Java bridge on Android (experimental)
 +
 +Opt-in build feature `java-mods`. It runs Fabric mods on a real Java VM (OpenJDK 25) inside the
@@ -1845,6 +1872,12 @@ index 0000000..595d58a
 +  the log ends with a `summary` line (counts, heap, time).
 +- `client` entrypoints are off by default: they expect a running Minecraft client. Create an
 +  empty file named `client-entrypoints.on` in `horizon-mods` to run them and see which fail.
++
++## Unobfuscated Minecraft (no intermediary mappings)
++
++If Fabric's Maven has no `intermediary` jar for the pinned version (HTTP 404), the bridge logs
++`Fabric publishes no intermediary mappings for this version` and uses the verified client jar as
++is, with nothing to remap (the unobfuscated versions keep their final names).
 diff --git a/tests/test_android_release_audit.py b/tests/test_android_release_audit.py
 index 567f6db..ee76f93 100644
 --- a/tests/test_android_release_audit.py
