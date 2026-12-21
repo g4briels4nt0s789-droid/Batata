@@ -39,6 +39,11 @@ jobs:
           git apply --check "../$patch_file"
           git apply "../$patch_file"
           git status --short
+      - name: Apply the bridge overrides (files in java-overrides/ replace the patched ones)
+        run: |
+          if [[ -d overlay/java-overrides ]]; then
+            cp -rv overlay/java-overrides/. base/
+          fi
       - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3
         with:
           distribution: temurin
